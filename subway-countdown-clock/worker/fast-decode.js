@@ -1,0 +1,373 @@
+// Minimal GTFS-realtime trip-update decoder for the Workers free plan (10 ms CPU).
+//
+// protobufjs builds a full object tree for every field in the feed, which costs
+// ~30 ms of CPU per request on Cloudflare for all 8 subway feeds. This reads the
+// raw protobuf bytes and pulls out only what /api/mta uses, skipping vehicle
+// positions entirely and dropping stop updates for stations nobody asked for.
+//
+// Field numbers come from pages/api/proto/gtfs-realtime.proto and nyct-subway.proto:
+//   FeedMessage     header=1 entity=2
+//   FeedHeader      timestamp=3
+//   FeedEntity      trip_update=3 (vehicle=4, alert=5 are skipped)
+//   TripUpdate      trip=1 stop_time_update=2
+//   TripDescriptor  trip_id=1 route_id=5 nyct_trip_descriptor=1001 (train_id=1)
+//   StopTimeUpdate  arrival=2 departure=3 stop_id=4
+//   StopTimeEvent   delay=1 time=2
+// Alerts (camsys/subway-alerts feed):
+//   FeedEntity      id=1 alert=5
+//   Alert           active_period=1 informed_entity=5 cause=6 effect=7
+//                   header_text=10 description_text=11
+//   TimeRange       start=1 end=2
+//   EntitySelector  route_id=2
+//   TranslatedString translation=1 -> Translation text=1
+
+const utf8Decoder = new TextDecoder();
+
+class Reader {
+  constructor(buf, pos = 0, end = buf.length) {
+    this.buf = buf;
+    this.pos = pos;
+    this.end = end;
+  }
+
+  // Unsigned varint as a JS number (exact up to 2^53; timestamps fit easily).
+  uvarint() {
+    const buf = this.buf;
+    let b = buf[this.pos++];
+    if (b < 0x80) return b;
+    let result = b & 0x7f;
+    let mul = 0x80;
+    do {
+      b = buf[this.pos++];
+      result += (b & 0x7f) * mul;
+      mul *= 0x80;
+    } while (b >= 0x80);
+    return result;
+  }
+
+  // int32 varint (negative values are sign-extended to 10 bytes on the wire).
+  int32() {
+    const buf = this.buf;
+    let result = 0;
+    let shift = 0;
+    let b;
+    do {
+      b = buf[this.pos++];
+      if (shift < 32) result |= (b & 0x7f) << shift;
+      shift += 7;
+    } while (b >= 0x80);
+    return result | 0;
+  }
+
+  // ASCII string (all GTFS ids used here are ASCII).
+  ascii(len) {
+    const buf = this.buf;
+    const end = this.pos + len;
+    let s = "";
+    for (let i = this.pos; i < end; i++) s += String.fromCharCode(buf[i]);
+    this.pos = end;
+    return s;
+  }
+
+  utf8(start, end) {
+    return utf8Decoder.decode(this.buf.subarray(start, end));
+  }
+
+  skip(wireType) {
+    switch (wireType) {
+      case 0:
+        while (this.buf[this.pos++] >= 0x80);
+        break;
+      case 1:
+        this.pos += 8;
+        break;
+      case 2: {
+        // Read the length first: `this.pos += this.uvarint()` would use the
+        // position from before the length prefix.
+        const len = this.uvarint();
+        this.pos += len;
+        break;
+      }
+      case 5:
+        this.pos += 4;
+        break;
+      default:
+        throw new Error(`Unsupported wire type ${wireType}`);
+    }
+  }
+}
+
+function readStopTimeEvent(r, end) {
+  let delay = 0;
+  let time = 0;
+  while (r.pos < end) {
+    const tag = r.uvarint();
+    const field = tag >>> 3;
+    if (field === 1 && (tag & 7) === 0) delay = r.int32();
+    else if (field === 2 && (tag & 7) === 0) time = r.uvarint();
+    else r.skip(tag & 7);
+  }
+  r.pos = end;
+  return { delay, time };
+}
+
+function readNyctTripDescriptor(r, end) {
+  let trainId = null;
+  while (r.pos < end) {
+    const tag = r.uvarint();
+    if (tag >>> 3 === 1 && (tag & 7) === 2) trainId = r.ascii(r.uvarint());
+    else r.skip(tag & 7);
+  }
+  r.pos = end;
+  return trainId;
+}
+
+function readTripDescriptor(r, end, trip) {
+  while (r.pos < end) {
+    const tag = r.uvarint();
+    const field = tag >>> 3;
+    const wire = tag & 7;
+    if (field === 1 && wire === 2) trip.tripId = r.ascii(r.uvarint());
+    else if (field === 5 && wire === 2) trip.routeId = r.ascii(r.uvarint());
+    else if (field === 1001 && wire === 2) {
+      const len = r.uvarint();
+      trip.trainId = readNyctTripDescriptor(r, r.pos + len);
+    } else r.skip(wire);
+  }
+  r.pos = end;
+}
+
+// Returns a stop update, or null if the stop isn't wanted.
+function readStopTimeUpdate(r, end, wantedStops) {
+  let stopId = null;
+  let arrival = null;
+  let departure = null;
+  while (r.pos < end) {
+    const tag = r.uvarint();
+    const field = tag >>> 3;
+    const wire = tag & 7;
+    if (wire !== 2) {
+      r.skip(wire);
+      continue;
+    }
+    const len = r.uvarint();
+    const fieldEnd = r.pos + len;
+    if (field === 4) {
+      stopId = r.ascii(len);
+      // stop_id usually comes after arrival/departure, but bail early if it doesn't.
+      if (wantedStops && !wantedStops.has(stopId)) {
+        r.pos = end;
+        return null;
+      }
+    } else if (field === 2) arrival = readStopTimeEvent(r, fieldEnd);
+    else if (field === 3) departure = readStopTimeEvent(r, fieldEnd);
+    else r.pos = fieldEnd;
+  }
+  r.pos = end;
+  if (stopId === null || (wantedStops && !wantedStops.has(stopId))) return null;
+  return {
+    stopId,
+    departureTime: departure?.time || 0,
+    departureDelay: departure?.delay || 0,
+    arrivalDelay: arrival?.delay || 0,
+  };
+}
+
+function readTripUpdate(r, end, wantedStops) {
+  const trip = { tripId: null, routeId: null, trainId: null, stops: [] };
+  while (r.pos < end) {
+    const tag = r.uvarint();
+    const field = tag >>> 3;
+    const wire = tag & 7;
+    if (wire !== 2) {
+      r.skip(wire);
+      continue;
+    }
+    const len = r.uvarint();
+    const fieldEnd = r.pos + len;
+    if (field === 1) readTripDescriptor(r, fieldEnd, trip);
+    else if (field === 2) {
+      const stop = readStopTimeUpdate(r, fieldEnd, wantedStops);
+      if (stop) trip.stops.push(stop);
+    } else r.pos = fieldEnd;
+  }
+  r.pos = end;
+  return trip;
+}
+
+/**
+ * Decode one GTFS-realtime feed.
+ * @param {Uint8Array} bytes  raw feed
+ * @param {Set<string>|null} wantedStops  keep only these stop ids (null = keep all)
+ * @returns {{ timestamp: number, trips: Array<{tripId, routeId, trainId, stops}> }}
+ *          Trips with no wanted stops are left out.
+ */
+export function decodeTripUpdates(bytes, wantedStops = null) {
+  const r = new Reader(bytes);
+  let timestamp = 0;
+  const trips = [];
+
+  while (r.pos < r.end) {
+    const tag = r.uvarint();
+    const field = tag >>> 3;
+    const wire = tag & 7;
+    if (wire !== 2) {
+      r.skip(wire);
+      continue;
+    }
+    const len = r.uvarint();
+    const end = r.pos + len;
+
+    if (field === 1) {
+      // FeedHeader: just the timestamp.
+      while (r.pos < end) {
+        const t = r.uvarint();
+        if (t >>> 3 === 3 && (t & 7) === 0) timestamp = r.uvarint();
+        else r.skip(t & 7);
+      }
+    } else if (field === 2) {
+      // FeedEntity: only trip_update (field 3) matters.
+      while (r.pos < end) {
+        const t = r.uvarint();
+        const w = t & 7;
+        if (t >>> 3 === 3 && w === 2) {
+          const tlen = r.uvarint();
+          const trip = readTripUpdate(r, r.pos + tlen, wantedStops);
+          if (trip.stops.length > 0) trips.push(trip);
+        } else r.skip(w);
+      }
+    }
+    r.pos = end;
+  }
+
+  return { timestamp, trips };
+}
+
+// ---------------------------------------------------------------------------
+// Service alerts
+
+// Byte range of the first Translation.text in a TranslatedString, or null.
+// Text is decoded later, and only for alerts that are kept.
+function firstTranslationRange(r, end) {
+  let range = null;
+  while (r.pos < end) {
+    const tag = r.uvarint();
+    if (tag >>> 3 === 1 && (tag & 7) === 2 && range === null) {
+      const len = r.uvarint();
+      const tEnd = r.pos + len;
+      while (r.pos < tEnd) {
+        const t = r.uvarint();
+        if (t >>> 3 === 1 && (t & 7) === 2) {
+          const textLen = r.uvarint();
+          range = [r.pos, r.pos + textLen];
+          r.pos += textLen;
+        } else r.skip(t & 7);
+      }
+      r.pos = tEnd;
+    } else r.skip(tag & 7);
+  }
+  r.pos = end;
+  return range;
+}
+
+function readAlert(r, end) {
+  const alert = {
+    activePeriod: null, // first TimeRange only, like server.js
+    routes: [],
+    cause: 1, // UNKNOWN_CAUSE (proto default)
+    effect: 8, // UNKNOWN_EFFECT (proto default)
+    headerRange: null,
+    descriptionRange: null,
+  };
+  while (r.pos < end) {
+    const tag = r.uvarint();
+    const field = tag >>> 3;
+    const wire = tag & 7;
+    if (field === 6 && wire === 0) alert.cause = r.uvarint();
+    else if (field === 7 && wire === 0) alert.effect = r.uvarint();
+    else if (wire !== 2) r.skip(wire);
+    else {
+      const len = r.uvarint();
+      const fEnd = r.pos + len;
+      if (field === 1) {
+        if (alert.activePeriod === null) {
+          let start = 0;
+          let stop = 0;
+          while (r.pos < fEnd) {
+            const t = r.uvarint();
+            if (t >>> 3 === 1 && (t & 7) === 0) start = r.uvarint();
+            else if (t >>> 3 === 2 && (t & 7) === 0) stop = r.uvarint();
+            else r.skip(t & 7);
+          }
+          alert.activePeriod = { start: start || null, end: stop || null };
+        }
+      } else if (field === 5) {
+        while (r.pos < fEnd) {
+          const t = r.uvarint();
+          if (t >>> 3 === 2 && (t & 7) === 2) {
+            const route = r.ascii(r.uvarint());
+            if (route && !alert.routes.includes(route)) alert.routes.push(route);
+          } else r.skip(t & 7);
+        }
+      } else if (field === 10) alert.headerRange = firstTranslationRange(r, fEnd);
+      else if (field === 11) alert.descriptionRange = firstTranslationRange(r, fEnd);
+      r.pos = fEnd;
+    }
+  }
+  r.pos = end;
+  return alert;
+}
+
+/**
+ * Decode the subway alerts feed into the shape /api/service-alerts returns
+ * (before filtering by line, sorting and the top-10 cut).
+ * @param {Uint8Array} bytes  raw camsys/subway-alerts feed
+ */
+export function decodeAlerts(bytes) {
+  const r = new Reader(bytes);
+  const alerts = [];
+
+  while (r.pos < r.end) {
+    const tag = r.uvarint();
+    const wire = tag & 7;
+    if (tag >>> 3 !== 2 || wire !== 2) {
+      r.skip(wire);
+      continue;
+    }
+    const len = r.uvarint();
+    const end = r.pos + len;
+    let id = null;
+    let alert = null;
+    while (r.pos < end) {
+      const t = r.uvarint();
+      const w = t & 7;
+      if (t >>> 3 === 1 && w === 2) {
+        const idLen = r.uvarint();
+        id = r.utf8(r.pos, r.pos + idLen);
+        r.pos += idLen;
+      } else if (t >>> 3 === 5 && w === 2) {
+        const alen = r.uvarint();
+        alert = readAlert(r, r.pos + alen);
+      } else r.skip(w);
+    }
+    r.pos = end;
+
+    if (alert && alert.routes.length > 0) {
+      const hr = alert.headerRange;
+      const dr = alert.descriptionRange;
+      alerts.push({
+        id,
+        headerText: (hr && r.utf8(hr[0], hr[1])) || "Service Alert",
+        descriptionText: dr ? r.utf8(dr[0], dr[1]) : "",
+        affectedLines: alert.routes,
+        activePeriod: alert.activePeriod,
+        isPlanned:
+          alert.cause === 9 || alert.cause === 10 || (id !== null && id.includes("planned_work")),
+        cause: alert.cause || 1,
+        effect: alert.effect || 8,
+      });
+    }
+  }
+
+  return alerts;
+}

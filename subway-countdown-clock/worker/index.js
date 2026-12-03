@@ -1,78 +1,256 @@
 // Cloudflare Worker entry point.
 // Static files (the Next.js `out/` build) are served by Workers static assets;
 // only /api/* requests reach this code (see run_worker_first in wrangler.jsonc).
+//
+// Ported from server.js. To stay within the free plan's 10 ms CPU per request:
+//  - feeds are decoded with a minimal hand-written decoder (fast-decode.js)
+//    instead of protobufjs, about 5-10x less CPU;
+//  - decoded feeds are kept in memory for a short time and shared by every
+//    request this Worker instance handles.
 
-import { transit_realtime } from "./gtfs-realtime.js";
+import { decodeTripUpdates, decodeAlerts } from "./fast-decode.js";
+import tripsData from "../pages/api/trips-data.json";
+import stationData from "../pages/api/station-data.json";
+import directionsData from "../pages/api/directions-data.json";
+import destinationCodes from "../pages/api/destination-codes.json";
 
-const FeedMessage = transit_realtime.FeedMessage;
+const MTA_BASE = "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/";
 
-const MTA_BASE = "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2F";
-
-// All NYCT subway GTFS-realtime feeds.
-const FEEDS = {
-  ace: "gtfs-ace",
-  "1234567": "gtfs",
-  bdfm: "gtfs-bdfm",
-  nqrw: "gtfs-nqrw",
-  g: "gtfs-g",
-  jz: "gtfs-jz",
-  l: "gtfs-l",
-  si: "gtfs-si",
+// All NYCT subway trip feeds. Every request uses all of them, so any station
+// works and trains rerouted onto another line's tracks still show up.
+const TRIP_FEEDS = {
+  ace: "nyct%2Fgtfs-ace",
+  "1234567": "nyct%2Fgtfs",
+  bdfm: "nyct%2Fgtfs-bdfm",
+  nqrw: "nyct%2Fgtfs-nqrw",
+  g: "nyct%2Fgtfs-g",
+  jz: "nyct%2Fgtfs-jz",
+  l: "nyct%2Fgtfs-l",
+  si: "nyct%2Fgtfs-si",
 };
+const ALERTS_FEED = "camsys%2Fsubway-alerts";
 
-// uint64 fields decode as a plain number, or as a Long object if the
-// "long" package gets picked up. Normalize to a number either way.
-function toNumber(value) {
-  if (value == null) return null;
-  return typeof value === "object" ? value.toNumber() : Number(value);
+const TRIP_FEED_TTL_MS = 15 * 1000; // the MTA updates feeds about every 15-30 s
+const ALERTS_TTL_MS = 60 * 1000; // the clock asks for alerts every 5 min
+
+// ---------------------------------------------------------------------------
+// In-memory cache (per Worker instance; lost when Cloudflare recycles it).
+// Holds finished results only: Workers can't share an in-flight fetch between
+// requests.
+
+const memo = new Map(); // key -> { at, value }
+
+async function cached(key, ttlMs, load) {
+  const hit = memo.get(key);
+  if (hit && Date.now() - hit.at < ttlMs) return hit.value;
+  const value = await load();
+  if (value !== null) memo.set(key, { at: Date.now(), value });
+  return value;
 }
 
-function json(data, status = 200) {
-  return new Response(JSON.stringify(data, null, 2), {
-    status,
-    headers: { "content-type": "application/json; charset=utf-8" },
+async function fetchBytes(path) {
+  const res = await fetch(MTA_BASE + path);
+  if (!res.ok) return null;
+  const buf = await res.arrayBuffer();
+  return buf.byteLength > 0 ? new Uint8Array(buf) : null;
+}
+
+// Decoded trip updates for one feed (all stops), or null if it couldn't load.
+function getTripFeed(name) {
+  return cached(`trips:${name}`, TRIP_FEED_TTL_MS, async () => {
+    try {
+      const bytes = await fetchBytes(TRIP_FEEDS[name]);
+      return bytes ? decodeTripUpdates(bytes) : null;
+    } catch (err) {
+      console.error(`Feed ${name} failed:`, String(err));
+      return null;
+    }
   });
 }
 
-// Test route: fetch and decode every feed, report what came back.
-// Checks that the MTA answers requests from Cloudflare and that decoding
-// fits within the Workers CPU limit (watch `wrangler tail` for CPU time).
-async function feedTest() {
-  const results = await Promise.all(
-    Object.entries(FEEDS).map(async ([name, path]) => {
-      try {
-        const res = await fetch(MTA_BASE + path);
-        if (!res.ok) return { feed: name, ok: false, status: res.status };
-        const bytes = new Uint8Array(await res.arrayBuffer());
-        const feed = FeedMessage.decode(bytes);
-        const trips = feed.entity.filter((e) => e.tripUpdate);
-        const sample = trips.find(
-          (e) => e.tripUpdate.trip?.[".transit_realtime.nyctTripDescriptor"]?.trainId
-        );
-        return {
-          feed: name,
-          ok: true,
-          kb: Math.round(bytes.length / 1024),
-          entities: feed.entity.length,
-          tripUpdates: trips.length,
-          feedTimestamp: toNumber(feed.header?.timestamp),
-          sampleTrainId:
-            sample?.tripUpdate.trip[".transit_realtime.nyctTripDescriptor"].trainId ?? null,
-        };
-      } catch (err) {
-        return { feed: name, ok: false, error: String(err) };
+function getAlerts() {
+  return cached("alerts", ALERTS_TTL_MS, async () => {
+    const bytes = await fetchBytes(ALERTS_FEED);
+    return bytes ? decodeAlerts(bytes) : null;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Helpers (same as server.js)
+
+function getDestinationFromTrainId(trainId) {
+  if (!trainId) return null;
+  const match = trainId.match(/\d{4}\+?\s+([A-Z0-9\-\/]+)$/);
+  if (match) {
+    const codes = match[1].split("/");
+    const destCode = codes.length >= 2 ? codes[1] : codes[0];
+    if (destinationCodes[destCode]) return destinationCodes[destCode];
+  }
+  return null;
+}
+
+function secsToMins(time) {
+  const minutes = Math.floor(time / 60);
+  const seconds = time % 60;
+  return `${minutes}m, ${seconds}s`;
+}
+
+// Workers run in UTC; the Pi ran server.js in New York time.
+const etaFormat = new Intl.DateTimeFormat("en-US", {
+  hour: "numeric",
+  minute: "2-digit",
+  timeZone: "America/New_York",
+});
+function convertEpoch(time) {
+  return etaFormat.format(new Date(time * 1000)).toLowerCase();
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/mta?stations=127N,127S,...
+
+async function handleMta(url) {
+  const stationIds = url.searchParams.get("stations")?.split(",").filter(Boolean);
+  if (!stationIds || stationIds.length === 0) {
+    return json({ error: "Missing stations parameter" }, 400);
+  }
+  const wanted = new Set(stationIds);
+
+  try {
+    const feeds = await Promise.all(Object.keys(TRIP_FEEDS).map(getTripFeed));
+
+    const currentTime = Math.round(Date.now() / 1000);
+    const stations = {};
+    const tripIds = new Set();
+
+    for (const feed of feeds) {
+      if (!feed) continue;
+      for (const trip of feed.trips) {
+        if (!trip.tripId || tripIds.has(trip.tripId)) continue;
+        tripIds.add(trip.tripId);
+
+        let destination = null; // worked out only if the trip stops at a wanted station
+
+        for (const stop of trip.stops) {
+          if (!wanted.has(stop.stopId) || !stop.departureTime) continue;
+          const timeDiff = stop.departureTime - currentTime;
+          if (timeDiff <= 0) continue;
+
+          if (destination === null) {
+            destination =
+              getDestinationFromTrainId(trip.trainId) ||
+              tripsData[trip.tripId.split("_").pop()] ||
+              undefined;
+          }
+
+          const stopId = stop.stopId;
+          if (!stations[stopId]) {
+            const base = directionsData[stopId.slice(0, -1)];
+            const lastChar = stopId.slice(-1);
+            let direction = "Unknown";
+            if (base) {
+              if (lastChar === "S") direction = base.south_direction_label || "Unknown";
+              else if (lastChar === "N") direction = base.north_direction_label || "Unknown";
+            }
+            stations[stopId] = {
+              name: stationData[stopId]?.stop_name || stopId,
+              direction,
+              trains: [],
+            };
+          }
+
+          stations[stopId].trains.push({
+            trainId: trip.routeId,
+            destination: destination ?? null,
+            eta: convertEpoch(stop.departureTime),
+            minAway: secsToMins(timeDiff),
+            rawEta: timeDiff,
+            delay: Math.max(stop.departureDelay, stop.arrivalDelay),
+          });
+        }
       }
-    })
-  );
+    }
+
+    for (const station of Object.values(stations)) {
+      station.trains.sort((a, b) => a.rawEta - b.rawEta);
+    }
+
+    return json({ stations });
+  } catch (err) {
+    console.error("MTA API Error:", String(err));
+    return json({ error: "Failed to fetch MTA data" }, 500);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/service-alerts?lines=A,C,E
+
+async function handleServiceAlerts(url) {
+  const linesParam = url.searchParams.get("lines");
+  if (!linesParam) return json({ alerts: [] });
+
+  const requested = linesParam.split(",").filter((l) => l && /^[A-Z0-9]+$/.test(l));
+  if (requested.length === 0) return json({ alerts: [] });
+
+  try {
+    const all = (await getAlerts()) || [];
+    const alerts = all.filter((a) => a.affectedLines.some((l) => requested.includes(l)));
+    alerts.sort((a, b) => {
+      if (!a.isPlanned && b.isPlanned) return -1;
+      if (a.isPlanned && !b.isPlanned) return 1;
+      return (b.activePeriod?.start || 0) - (a.activePeriod?.start || 0);
+    });
+    return json({ alerts: alerts.slice(0, 10) });
+  } catch (err) {
+    console.error("Service alerts error:", String(err));
+    return json({ alerts: [] });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/feed-test: checks every feed loads (kept for troubleshooting).
+
+async function handleFeedTest() {
+  const names = Object.keys(TRIP_FEEDS);
+  const feeds = await Promise.all(names.map(getTripFeed));
+  const results = names.map((name, i) => {
+    const feed = feeds[i];
+    if (!feed) return { feed: name, ok: false };
+    return {
+      feed: name,
+      ok: true,
+      tripUpdates: feed.trips.length,
+      feedTimestamp: feed.timestamp,
+      sampleTrainId: feed.trips.find((t) => t.trainId)?.trainId ?? null,
+    };
+  });
   return json({ allOk: results.every((r) => r.ok), feeds: results });
 }
+
+// ---------------------------------------------------------------------------
 
 export default {
   async fetch(request) {
     const url = new URL(request.url);
 
-    if (url.pathname === "/api/feed-test") return feedTest();
-
-    return json({ error: "Not found" }, 404);
+    switch (url.pathname) {
+      case "/api/mta":
+        return handleMta(url);
+      case "/api/service-alerts":
+        return handleServiceAlerts(url);
+      case "/api/feed-test":
+        return handleFeedTest();
+      default:
+        return json({ error: "Not found" }, 404);
+    }
   },
 };

@@ -8,7 +8,6 @@
     "start": "next start",
     "serve": "node server.js",
     "lint": "eslint",
-    "proto:gen": "npx -y -p protobufjs-cli pbjs -t static-module -w es6 --no-create --no-verify --no-convert --no-delimited --no-encode --no-typeurl -o worker/gtfs-realtime.js pages/api/proto/gtfs-realtime.proto pages/api/proto/nyct-subway.proto",
     "cf:dev": "npm run build && npx -y -p node@22 -- wrangler dev",
     "cf:deploy": "npm run build && npx -y -p node@22 -- wrangler deploy",
     "cf:tail": "npx -y -p node@22 -- wrangler tail"
