@@ -1,26 +1,28 @@
 "use client";
-import { useEffect, useState } from "react";
-import subwayColors from "../pages/api/subway-colors.json";
+// The clock. Runs on the Pi (or in any browser).
+//
+// Its settings live on the server under a long random device id (kept in the
+// URL as ?device=... and in localStorage). With no settings yet it shows a
+// short code: entering that code on /setup (phone or laptop) links that
+// device, which can then choose stations. The ⚙️ button shows a new code, to
+// link another phone.
+
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Bullet, alertLines } from "./lib/lines";
+import { type ClockConfig, groupStations, normalizeConfig } from "./lib/config";
 
 const MAX_NUM = 3;
+const SLOW_POLL_MS = 15_000; // settings check once set up
+const FAST_POLL_MS = 3_000; // while a code is showing, or just after a phone links
+const FAST_AFTER_LINK_MS = 5 * 60_000;
+const BUTTON_HIDE_MS = 10_000;
+const DEVICE_KEY = "clockDeviceId";
+const CACHE_KEY = "clockConfig";
+const DEVICE_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
 
-// Train bullet component
-function TrainBullet({ line }: { line: string }) {
-  const lineData = subwayColors.lines[line as keyof typeof subwayColors.lines];
-  const color = lineData?.hex_color || "#808183";
-  // Yellow lines need dark text for contrast
-  const textColor = ["N", "Q", "R", "W"].includes(line) ? "#000000" : "#FFFFFF";
-
-  return (
-    <div
-      className="inline-flex items-center justify-center w-8 h-8 rounded-full font-bold text-sm"
-      style={{ backgroundColor: color, color: textColor }}
-    >
-      {line}
-    </div>
-  );
-}
-
+type Train = { trainId: string; rawEta: number; destination: string | null; delay?: number };
+type StationData = { name: string; direction: string; trains: Train[] };
+type MtaData = { stations: Record<string, StationData> };
 type ServiceAlert = {
   id: string;
   headerText: string;
@@ -31,698 +33,728 @@ type ServiceAlert = {
   cause: number;
   effect: number;
 };
+type Pairing = { code: string; expiresAt: number }; // expiresAt in this browser's clock
+
+// ---------------------------------------------------------------------------
+// Device id and settings
+
+function newDeviceId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(18));
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_");
+}
+
+let deviceIdCache: string | null = null;
+
+/** This clock's id: from ?device=, else saved in this browser, else a new one (then kept in both). */
+function readDeviceId() {
+  if (deviceIdCache) return deviceIdCache;
+  const params = new URLSearchParams(window.location.search);
+  let id = params.get("device");
+  if (!id || !DEVICE_ID_RE.test(id)) id = localStorage.getItem(DEVICE_KEY);
+  if (!id || !DEVICE_ID_RE.test(id)) id = newDeviceId();
+  localStorage.setItem(DEVICE_KEY, id);
+  if (params.get("device") !== id) {
+    params.set("device", id);
+    window.history.replaceState(null, "", `${window.location.pathname}?${params}`);
+  }
+  return (deviceIdCache = id);
+}
+
+const noSubscribe = () => () => {};
+
+/** null while prerendering, then the id. */
+function useDeviceId() {
+  return useSyncExternalStore(noSubscribe, readDeviceId, () => null);
+}
+
+/** The settings this browser last got for `deviceId`, if any. */
+function readCachedSettings(deviceId: string): { config: ClockConfig; updatedAt: number | null } | null {
+  try {
+    const cached = JSON.parse(localStorage.getItem(CACHE_KEY) || "null");
+    if (cached?.deviceId === deviceId && cached.config) {
+      return { config: normalizeConfig(cached.config), updatedAt: cached.updatedAt ?? null };
+    }
+  } catch {
+    /* ignore a bad saved copy */
+  }
+  return null;
+}
+
+type Settings = {
+  ready: boolean; // false until the server (or the saved copy) has answered
+  config: ClockConfig | null; // null = not set up yet
+  pairing: Pairing | null; // a code is showing
+  linkedWaiting: boolean; // a phone linked but hasn't saved settings yet
+  offline: boolean;
+  startPairing: () => void;
+  cancelPairing: () => void;
+};
+
+/** Keeps the clock's settings in step with the server, and runs pairing. */
+function useClockSettings(deviceId: string | null): Settings {
+  // Show the last settings straight away (also covers starting up offline).
+  const cached = useMemo(() => (deviceId ? readCachedSettings(deviceId) : null), [deviceId]);
+  const [answered, setAnswered] = useState(false);
+  const [fetchedConfig, setConfig] = useState<ClockConfig | null | undefined>(undefined); // undefined = not fetched yet
+  const [pairing, setPairing] = useState<Pairing | null>(null);
+  const [linkedWaiting, setLinkedWaiting] = useState(false);
+  const [offline, setOffline] = useState(false);
+  const actions = useRef({ start: () => {}, cancel: () => {} });
+
+  useEffect(() => {
+    if (!deviceId) return;
+    const base = `/api/device/${encodeURIComponent(deviceId)}`;
+    // Loop state; the React state above is copied from it.
+    const saved = readCachedSettings(deviceId);
+    const s = {
+      updatedAt: saved?.updatedAt ?? null,
+      hasConfig: saved !== null,
+      pairing: null as Pairing | null,
+      linkedWaiting: false,
+      wantPairing: false,
+      fastUntil: 0,
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let busy = false;
+    let stopped = false;
+
+    async function requestCode() {
+      const res = await fetch(`${base}/pair`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok || !data.code) throw new Error(data.error || `pair ${res.status}`);
+      s.pairing = { code: data.code, expiresAt: Date.now() + (data.expiresIn ?? data.expiresAt - Date.now()) };
+      s.linkedWaiting = false;
+    }
+
+    async function check() {
+      if (s.wantPairing) {
+        s.wantPairing = false;
+        await requestCode();
+      }
+      const res = await fetch(`${base}/config`, { cache: "no-store" });
+      if (!res.ok) throw new Error(`config ${res.status}`);
+      const data = await res.json();
+
+      const hasConfig = data.config != null;
+      if (data.updatedAt !== s.updatedAt || hasConfig !== s.hasConfig) {
+        s.updatedAt = data.updatedAt;
+        s.hasConfig = hasConfig;
+        if (hasConfig) {
+          const c = normalizeConfig(data.config);
+          s.linkedWaiting = false;
+          setConfig(c);
+          localStorage.setItem(CACHE_KEY, JSON.stringify({ deviceId, config: c, updatedAt: s.updatedAt }));
+        } else {
+          setConfig(null);
+          localStorage.removeItem(CACHE_KEY);
+        }
+      }
+
+      if (s.pairing && !data.codeActive) {
+        // The code is gone: a phone claimed it, or it ran out. 30 s of slack
+        // so one isn't mistaken for the other.
+        const ranOut = s.pairing.expiresAt - Date.now() < 30_000;
+        s.pairing = null;
+        if (!ranOut) {
+          s.fastUntil = Date.now() + FAST_AFTER_LINK_MS;
+          s.linkedWaiting = !s.hasConfig;
+        }
+      }
+      // Not set up: always show a code (a new one when the old runs out).
+      if (!s.hasConfig && !s.pairing && !s.linkedWaiting) await requestCode();
+    }
+
+    function schedule(ms: number) {
+      clearTimeout(timer);
+      timer = setTimeout(run, ms);
+    }
+
+    async function run() {
+      if (busy) return schedule(300);
+      busy = true;
+      try {
+        await check();
+        setOffline(false);
+      } catch (err) {
+        console.error(err);
+        setOffline(true);
+      }
+      busy = false;
+      if (stopped) return;
+      setAnswered(true);
+      setPairing(s.pairing);
+      setLinkedWaiting(s.linkedWaiting);
+      const fast = s.pairing || s.linkedWaiting || Date.now() < s.fastUntil;
+      schedule(fast ? FAST_POLL_MS : SLOW_POLL_MS);
+    }
+
+    actions.current = {
+      start: () => {
+        s.wantPairing = true;
+        schedule(0);
+      },
+      cancel: () => {
+        s.pairing = null;
+        s.linkedWaiting = false;
+        setPairing(null);
+        setLinkedWaiting(false);
+        fetch(`${base}/pair`, { method: "DELETE" }).catch(() => {});
+      },
+    };
+
+    run();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [deviceId]);
+
+  return {
+    ready: answered || cached !== null,
+    config: fetchedConfig === undefined ? (cached?.config ?? null) : fetchedConfig,
+    pairing,
+    linkedWaiting,
+    offline,
+    startPairing: () => actions.current.start(),
+    cancelPairing: () => actions.current.cancel(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Page
 
 export default function Home() {
-  const [mtaData, setMtaData] = useState<{
-    stations: Record<string, { name: string; direction: string; trains: { trainId: string; rawEta: number; destination: string; delay?: number }[] }>;
-  } | null>(null);
+  const deviceId = useDeviceId();
+  const settings = useClockSettings(deviceId);
+  const { ready, config, pairing, linkedWaiting, offline } = settings;
+
+  if (!ready) {
+    return <FullScreenMessage>{offline ? "Can't reach the server. Retrying…" : "Loading…"}</FullScreenMessage>;
+  }
+  if (pairing) {
+    return <PairingScreen pairing={pairing} onCancel={config ? settings.cancelPairing : undefined} />;
+  }
+  if (!config) {
+    if (linkedWaiting) {
+      return (
+        <FullScreenMessage>
+          <p className="text-3xl font-bold mb-3">Linked!</p>
+          <p className="text-xl text-gray-300 mb-8">Choose your stations on your phone.</p>
+          <button onClick={settings.startPairing} className="bg-gray-700 active:bg-gray-500 px-6 py-4 rounded-lg text-lg">
+            Show a new code
+          </button>
+        </FullScreenMessage>
+      );
+    }
+    return <FullScreenMessage>Can&apos;t reach the server. Retrying…</FullScreenMessage>;
+  }
+  return <ClockView config={config} offline={offline} onLinkPhone={settings.startPairing} />;
+}
+
+function FullScreenMessage({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="h-screen flex flex-col items-center justify-center text-center p-6 text-gray-400 text-lg">
+      {children}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Pairing screen: code, QR code, and where to enter it
+
+function PairingScreen({ pairing, onCancel }: { pairing: Pairing; onCancel?: () => void }) {
+  const [origin, setOrigin] = useState("");
+  const [qr, setQr] = useState<{ size: number; path: string } | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => setOrigin(window.location.origin), []);
+
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 5000);
+    return () => clearInterval(t);
+  }, []);
+
+  // The QR code opens /setup with the code filled in. The library loads only here.
+  useEffect(() => {
+    if (!origin) return;
+    let alive = true;
+    import("qrcode-generator").then(({ default: qrcode }) => {
+      const q = qrcode(0, "M");
+      q.addData(`${origin}/setup/?code=${pairing.code}`);
+      q.make();
+      const n = q.getModuleCount();
+      let path = "";
+      for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (q.isDark(r, c)) path += `M${c} ${r}h1v1h-1z`;
+      if (alive) setQr({ size: n, path });
+    });
+    return () => {
+      alive = false;
+    };
+  }, [origin, pairing.code]);
+
+  const minutes = Math.max(1, Math.ceil((pairing.expiresAt - now) / 60_000));
+  const host = origin.replace(/^https?:\/\//, "");
+
+  return (
+    <div className="h-screen flex flex-col landscape:flex-row items-center justify-center gap-6 landscape:gap-10 p-6 text-center">
+      <div className="bg-white p-3 rounded-xl flex-shrink-0" style={{ width: "min(38vh, 60vw)", height: "min(38vh, 60vw)" }}>
+        {qr && (
+          <svg viewBox={`0 0 ${qr.size} ${qr.size}`} className="w-full h-full" shapeRendering="crispEdges">
+            <path d={qr.path} fill="#000" />
+          </svg>
+        )}
+      </div>
+      <div className="flex flex-col items-center">
+        <h1 className="text-2xl font-bold mb-2">{onCancel ? "Change settings from your phone" : "Set up this clock"}</h1>
+        <p className="text-gray-400">Scan the code with your phone, or go to</p>
+        <p className="font-mono text-lg my-1 break-all">{host}/setup</p>
+        <p className="text-gray-400">and enter</p>
+        <p className="font-mono font-bold tracking-[0.2em] my-2" style={{ fontSize: "clamp(3rem, 12vh, 7rem)" }}>
+          {pairing.code}
+        </p>
+        <p className="text-gray-500 text-sm">Code expires in about {minutes} min</p>
+        {onCancel && (
+          <button onClick={onCancel} className="mt-6 bg-gray-700 active:bg-gray-500 px-8 py-4 rounded-lg text-lg">
+            Cancel
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// The clock display
+
+function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offline: boolean; onLinkPhone: () => void }) {
+  const { displayMode } = config;
+  const [mtaData, setMtaData] = useState<MtaData | null>(null);
   const [serviceAlerts, setServiceAlerts] = useState<ServiceAlert[]>([]);
   const [currentTime, setCurrentTime] = useState(new Date());
-  const [stations, setStations] = useState<string | null>(null); // null until loaded from localStorage
-  const [showSettings, setShowSettings] = useState(true);
-  const [displayMode, setDisplayMode] = useState<"normal" | "compact" | "portrait">("portrait");
   const [showTimeFormat, setShowTimeFormat] = useState<Set<string>>(new Set());
   const [expandedAlert, setExpandedAlert] = useState<ServiceAlert | null>(null);
+  const [showButton, setShowButton] = useState(true);
   const [showDebug, setShowDebug] = useState(false);
   const [viewportSize, setViewportSize] = useState({ width: 0, height: 0 });
+  const hideTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
-  // Track viewport size for debug
+  const stationsKey = config.stations.join(",");
+  const groups = groupStations(config.stations);
+
+  // ⚙️ button: shown for a few seconds at start and after each tap.
+  const revealButton = () => {
+    setShowButton(true);
+    clearTimeout(hideTimer.current);
+    hideTimer.current = setTimeout(() => setShowButton(false), BUTTON_HIDE_MS);
+  };
   useEffect(() => {
-    const updateSize = () => {
-      setViewportSize({ width: window.innerWidth, height: window.innerHeight });
-    };
+    revealButton();
+    return () => clearTimeout(hideTimer.current);
+  }, []);
+
+  // ?debug=true shows the viewport overlay
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get("debug") !== "true") return;
+    setShowDebug(true);
+    const updateSize = () => setViewportSize({ width: window.innerWidth, height: window.innerHeight });
     updateSize();
-    window.addEventListener('resize', updateSize);
-    return () => window.removeEventListener('resize', updateSize);
+    window.addEventListener("resize", updateSize);
+    return () => window.removeEventListener("resize", updateSize);
   }, []);
 
-  // Load stations and display mode from localStorage or URL params
+  // Trains, every 30 seconds
   useEffect(() => {
-    // Check URL params first (allows setting via URL)
-    const urlParams = new URLSearchParams(window.location.search);
-
-    // Check for debug mode
-    if (urlParams.get("debug") === "true") {
-      setShowDebug(true);
-    }
-    const urlMode = urlParams.get("mode");
-    const urlStations = urlParams.get("stations");
-
-    if (urlStations) {
-      setStations(urlStations);
-      localStorage.setItem("selectedStations", urlStations);
-    } else {
-      const savedStations = localStorage.getItem("selectedStations");
-      // Use saved stations or default (High St A/C, Clark St 2/3, York St F)
-      setStations(savedStations || "A40N,A40S,231N,231S,F18N,F18S");
-    }
-
-    if (urlMode === "portrait" || urlMode === "compact" || urlMode === "normal") {
-      setDisplayMode(urlMode);
-      localStorage.setItem("displayMode", urlMode);
-    } else {
-      const savedDisplayMode = localStorage.getItem("displayMode");
-      if (savedDisplayMode === "compact" || savedDisplayMode === "portrait" || savedDisplayMode === "normal") {
-        setDisplayMode(savedDisplayMode);
-      } else {
-        // Default to portrait mode
-        setDisplayMode("portrait");
-      }
-    }
-  }, []);
-
-  useEffect(() => {
-    // Don't fetch until stations are loaded from localStorage
-    if (stations === null) return;
-
+    setMtaData(null);
+    if (!stationsKey) return;
     async function fetchMTA() {
       try {
-        const response = await fetch(`/api/mta?stations=${stations}`);
-        const data = await response.json();
-        setMtaData(data);
+        const response = await fetch(`/api/mta?stations=${stationsKey}`);
+        if (!response.ok) throw new Error(`mta ${response.status}`);
+        setMtaData(await response.json());
       } catch (error) {
-        console.error("Failed to fetch MTA data:", error);
+        console.error("Failed to fetch MTA data:", error); // keep showing the last data
       }
     }
-
-    // Fetch data immediately
     fetchMTA();
-
-    // Set up an interval to fetch data every 30 seconds
     const interval = setInterval(fetchMTA, 30 * 1000);
-
-    // Clean up the interval when the component unmounts
     return () => clearInterval(interval);
-  }, [stations]);
+  }, [stationsKey]);
 
-  // Fetch service alerts
+  // Service alerts for the lines actually serving these stations, every 5 minutes
+  const linesKey = mtaData
+    ? [...new Set(Object.values(mtaData.stations).flatMap((s) => s.trains.flatMap((t) => alertLines(t.trainId))))]
+        .sort()
+        .join(",")
+    : "";
   useEffect(() => {
-    // Don't fetch until stations are loaded from localStorage
-    if (!stations) return;
-
-    // Capture stations value for use in async function
-    const stationList = stations;
-
+    if (!linesKey) {
+      setServiceAlerts([]);
+      return;
+    }
     async function fetchAlerts() {
       try {
-        // Extract unique lines from stations
-        // A40N -> A, 231N -> 2,3 (numbers are individual lines)
-        const lines = [...new Set(
-          stationList.split(',').flatMap(s => {
-            const match = s.match(/^([A-Z]+)|(\d+)/g);
-            if (!match) return [];
-            return match.map(m => m.match(/[A-Z]/) ? m : m.split('').filter(c => /\d/.test(c))).flat();
-          }).filter(Boolean)
-        )];
-
-        if (lines.length > 0) {
-          const response = await fetch(`/api/service-alerts?lines=${lines.join(',')}`);
-          const data = await response.json();
-          setServiceAlerts(data.alerts || []);
-        }
+        const response = await fetch(`/api/service-alerts?lines=${linesKey}`);
+        const data = await response.json();
+        setServiceAlerts(data.alerts || []);
       } catch (error) {
         console.error("Failed to fetch service alerts:", error);
       }
     }
-
     fetchAlerts();
-    // Refresh alerts every 5 minutes
     const interval = setInterval(fetchAlerts, 5 * 60 * 1000);
     return () => clearInterval(interval);
-  }, [stations]);
+  }, [linesKey]);
 
-  // Update clock every second
+  // Clock, every second
   useEffect(() => {
-    const clockInterval = setInterval(() => {
-      setCurrentTime(new Date());
-    }, 1000);
-
+    const clockInterval = setInterval(() => setCurrentTime(new Date()), 1000);
     return () => clearInterval(clockInterval);
   }, []);
 
-  // Prevent screen from sleeping
+  // Keep the screen awake
   useEffect(() => {
-    let wakeLock: any = null;
-
+    type WakeLock = { release: () => Promise<void> };
+    let wakeLock: WakeLock | null = null;
     async function requestWakeLock() {
       try {
-        if ('wakeLock' in navigator) {
-          wakeLock = await (navigator as any).wakeLock.request('screen');
-          console.log('Wake Lock acquired');
+        if ("wakeLock" in navigator) {
+          wakeLock = await (navigator as unknown as { wakeLock: { request: (t: string) => Promise<WakeLock> } }).wakeLock.request("screen");
         }
       } catch (err) {
-        console.error('Wake Lock error:', err);
+        console.error("Wake Lock error:", err);
       }
     }
-
     requestWakeLock();
-
-    // Re-acquire wake lock when page becomes visible again
     const handleVisibilityChange = () => {
-      if (wakeLock !== null && document.visibilityState === 'visible') {
-        requestWakeLock();
-      }
+      if (wakeLock !== null && document.visibilityState === "visible") requestWakeLock();
     };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-
+    document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
-      if (wakeLock !== null) {
-        wakeLock.release().then(() => {
-          console.log('Wake Lock released');
-        });
-      }
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      wakeLock?.release();
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, []);
 
-  const timeString = currentTime.toLocaleTimeString('en-US', {
-    hour: 'numeric',
-    minute: '2-digit',
-    hour12: true
-  });
+  const timeString = currentTime.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true });
 
-  // Toggle time format for a specific station
   const toggleTimeFormat = (stationId: string) => {
-    setShowTimeFormat(prev => {
-      const newSet = new Set(prev);
-      if (newSet.has(stationId)) {
-        newSet.delete(stationId);
-      } else {
-        newSet.add(stationId);
-      }
-      return newSet;
+    setShowTimeFormat((prev) => {
+      const next = new Set(prev);
+      if (next.has(stationId)) next.delete(stationId);
+      else next.add(stationId);
+      return next;
     });
   };
 
-  // Format arrival time from rawEta (seconds)
-  const formatArrivalTime = (rawEta: number) => {
-    const arrivalDate = new Date(Date.now() + rawEta * 1000);
-    return arrivalDate.toLocaleTimeString('en-US', {
-      hour: 'numeric',
-      minute: '2-digit',
-      hour12: true
-    });
-  };
+  const formatArrivalTime = (rawEta: number) =>
+    new Date(Date.now() + rawEta * 1000).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true });
+
+  const minutesAway = (rawEta: number) => (rawEta < 60 ? "0" : String(Math.floor(rawEta / 60)));
+  const stationName = (base: string) =>
+    mtaData?.stations[`${base}N`]?.name || mtaData?.stations[`${base}S`]?.name || base;
+
+  // Currently active alerts, split into service changes and planned work
+  const nowSecs = Math.floor(Date.now() / 1000);
+  const currentAlerts = serviceAlerts.filter((alert) => {
+    if (!alert.activePeriod) return true;
+    const { start, end } = alert.activePeriod;
+    return (!start || nowSecs >= start) && (end === null || nowSecs <= end);
+  });
+  const activeAlerts = currentAlerts.filter((a) => !a.isPlanned);
+  const plannedAlerts = currentAlerts.filter((a) => a.isPlanned);
+
+  const zoom = config.zoom / 100;
 
   return (
     <div
-      className="h-screen font-sans relative overflow-hidden flex flex-col"
+      className="font-sans relative overflow-hidden flex flex-col"
+      style={{ height: `${100 / zoom}vh`, zoom: zoom === 1 ? undefined : zoom }}
       onClick={(e) => {
-        // Toggle settings visibility when clicking the display area (not the button itself)
-        if ((e.target as HTMLElement).closest('a, button')) return;
-        setShowSettings(!showSettings);
+        if ((e.target as HTMLElement).closest("a, button")) return;
+        if (showButton) setShowButton(false);
+        else revealButton();
       }}
     >
-      {/* Settings button - large touch target, toggleable */}
-      {showSettings && (
-        <a
-          href="/setup"
+      {showButton && (
+        <button
+          onClick={onLinkPhone}
+          aria-label="Change settings from your phone"
           className="fixed top-4 right-4 bg-gray-700 hover:bg-gray-600 active:bg-gray-500 text-white p-4 rounded-lg text-xl font-bold z-10 min-w-[80px] min-h-[80px] flex items-center justify-center"
         >
           ⚙️
-        </a>
+        </button>
       )}
 
-      {/* Expanded Alert Modal */}
-      {expandedAlert && (
-        <div
-          className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4"
-          onClick={() => setExpandedAlert(null)}
-        >
-          <div
-            className={`${expandedAlert.isPlanned ? 'bg-blue-600' : 'bg-red-600'} text-white p-6 rounded-lg max-w-md w-full max-h-[80vh] overflow-y-auto`}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-start gap-3 mb-4">
-              <span className="text-2xl">{expandedAlert.isPlanned ? '🔧' : '⚠'}</span>
-              <div>
-                {expandedAlert.affectedLines.length > 0 && (
-                  <div className="flex gap-1 mb-2">
-                    {expandedAlert.affectedLines.map(line => (
-                      <span
-                        key={line}
-                        className="inline-flex items-center justify-center w-6 h-6 rounded-full font-bold text-xs"
-                        style={{
-                          backgroundColor: subwayColors.lines[line as keyof typeof subwayColors.lines]?.hex_color || "#808183",
-                          color: ["N", "Q", "R", "W"].includes(line) ? "#000000" : "#FFFFFF"
-                        }}
-                      >
-                        {line}
-                      </span>
-                    ))}
-                  </div>
-                )}
-                <h3 className="text-lg font-bold">{expandedAlert.headerText}</h3>
-              </div>
-            </div>
-            <p className="text-base leading-relaxed whitespace-pre-wrap">{expandedAlert.descriptionText}</p>
-            {expandedAlert.activePeriod?.start && (
-              <p className="mt-4 text-sm opacity-80">
-                {new Date(expandedAlert.activePeriod.start * 1000).toLocaleString('en-US', {
-                  weekday: 'short',
-                  month: 'short',
-                  day: 'numeric',
-                  hour: 'numeric',
-                  minute: '2-digit'
-                })}
-                {expandedAlert.activePeriod.end && (
-                  <> - {new Date(expandedAlert.activePeriod.end * 1000).toLocaleString('en-US', {
-                    weekday: 'short',
-                    month: 'short',
-                    day: 'numeric',
-                    hour: 'numeric',
-                    minute: '2-digit'
-                  })}</>
-                )}
-              </p>
-            )}
-            <p className="mt-4 text-center text-sm opacity-60">Tap anywhere to close</p>
-          </div>
-        </div>
-      )}
+      {expandedAlert && <AlertModal alert={expandedAlert} onClose={() => setExpandedAlert(null)} />}
 
       {(displayMode === "compact" || displayMode === "portrait") && (
         <div className="px-3 pt-2 flex-shrink-0">
-          {/* Time and Service Alerts Header */}
           <div className="flex items-center justify-between mb-1">
             <h1 className="text-lg font-bold">{timeString}</h1>
           </div>
-
-          {/* Service Alerts Ticker */}
-          {(() => {
-            const now = Math.floor(Date.now() / 1000); // Current time in Unix timestamp
-
-            // Filter alerts that are currently active (within their time range)
-            const currentAlerts = serviceAlerts.filter(alert => {
-              if (!alert.activePeriod) return true; // Show if no time range specified
-              const { start, end } = alert.activePeriod;
-
-              // Alert is active if:
-              // - No end time and start time has passed, OR
-              // - Current time is between start and end
-              if (end === null) {
-                return !start || now >= start;
-              }
-              return (!start || now >= start) && now <= end;
-            });
-
-            const activeAlerts = currentAlerts.filter(a => !a.isPlanned);
-            const plannedAlerts = currentAlerts.filter(a => a.isPlanned);
-
-            return (
-              <div className="space-y-1">
-                {/* Active Alerts - Red/Orange */}
-                {activeAlerts.length > 0 && (
-                  <div
-                    className="bg-red-600 text-white px-3 py-2 rounded text-base overflow-hidden relative cursor-pointer"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setExpandedAlert(activeAlerts[0]);
-                    }}
-                  >
-                    <div className="flex items-center gap-2">
-                      <span className="font-bold flex-shrink-0">⚠</span>
-                      <div className="flex-1 overflow-hidden relative">
-                        <div className="animate-scroll whitespace-nowrap">
-                          {activeAlerts.map((alert) => (
-                            <span
-                              key={alert.id}
-                              className="inline-block mr-16"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setExpandedAlert(alert);
-                              }}
-                            >
-                              <span className="font-semibold">
-                                {alert.affectedLines.length > 0 && `[${alert.affectedLines.join(',')}] `}
-                              </span>
-                              <span>{alert.headerText}</span>
-                            </span>
-                          ))}
-                          {/* Duplicate for seamless loop */}
-                          {activeAlerts.map((alert) => (
-                            <span
-                              key={`${alert.id}-dup`}
-                              className="inline-block mr-16"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setExpandedAlert(alert);
-                              }}
-                            >
-                              <span className="font-semibold">
-                                {alert.affectedLines.length > 0 && `[${alert.affectedLines.join(',')}] `}
-                              </span>
-                              <span>{alert.headerText}</span>
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* Planned Work - Blue */}
-                {plannedAlerts.length > 0 && (
-                  <div
-                    className="bg-blue-600 text-white px-3 py-2 rounded text-base overflow-hidden relative cursor-pointer"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setExpandedAlert(plannedAlerts[0]);
-                    }}
-                  >
-                    <div className="flex items-center gap-2">
-                      <span className="font-bold flex-shrink-0">🔧</span>
-                      <div className="flex-1 overflow-hidden relative">
-                        <div className="animate-scroll whitespace-nowrap">
-                          {plannedAlerts.map((alert) => (
-                            <span
-                              key={alert.id}
-                              className="inline-block mr-16"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setExpandedAlert(alert);
-                              }}
-                            >
-                              <span className="font-semibold">
-                                {alert.affectedLines.length > 0 && `[${alert.affectedLines.join(',')}] `}
-                              </span>
-                              <span>{alert.headerText}</span>
-                            </span>
-                          ))}
-                          {/* Duplicate for seamless loop */}
-                          {plannedAlerts.map((alert) => (
-                            <span
-                              key={`${alert.id}-dup`}
-                              className="inline-block mr-16"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setExpandedAlert(alert);
-                              }}
-                            >
-                              <span className="font-semibold">
-                                {alert.affectedLines.length > 0 && `[${alert.affectedLines.join(',')}] `}
-                              </span>
-                              <span>{alert.headerText}</span>
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-            );
-          })()}
+          <div className="space-y-1">
+            <AlertTicker alerts={activeAlerts} className="bg-red-600" icon="⚠" onOpen={setExpandedAlert} />
+            <AlertTicker alerts={plannedAlerts} className="bg-blue-600" icon="🔧" onOpen={setExpandedAlert} />
+          </div>
         </div>
       )}
-      <div className={
-        displayMode === "normal"
-          ? "flex min-h-screen items-center justify-center"
-          : "flex-1 flex flex-col min-h-0"
-      }>
-        <main className={`flex flex-col flex-1 min-h-0 ${
-          displayMode === "normal" ? "px-16 max-w-3xl w-full justify-center" : "px-3 w-full"
-        }`}>
+
+      <div className={displayMode === "normal" ? "flex flex-1 items-center justify-center overflow-y-auto" : "flex-1 flex flex-col min-h-0"}>
+        <main className={`flex flex-col flex-1 min-h-0 ${displayMode === "normal" ? "px-16 max-w-3xl w-full justify-center" : "px-3 w-full"}`}>
           {displayMode === "normal" && <h1 className="text-2xl font-bold">{timeString}</h1>}
           <div className={displayMode === "normal" ? "mt-4" : "flex-1 flex flex-col min-h-0"}>
-          {mtaData ? (
-            displayMode === "portrait" ? (
-              // Portrait mode - optimized for 480x800, fills screen
+            {groups.length === 0 ? (
+              <div className="flex-1 flex flex-col items-center justify-center text-center gap-4 py-8">
+                <p className="text-xl">No stations chosen yet.</p>
+                <button onClick={onLinkPhone} className="bg-blue-600 active:bg-blue-500 px-6 py-4 rounded-lg text-lg">
+                  Choose stations on your phone
+                </button>
+              </div>
+            ) : !mtaData ? (
+              <p>Loading data...</p>
+            ) : displayMode === "portrait" ? (
+              // Portrait: 480x800, fills the screen
               <div className="flex flex-col flex-1 justify-between gap-1">
-                {/* Group stations by base ID (without N/S suffix) */}
-                {(() => {
-                  // Get unique base station IDs
-                  const baseStationIds = [...new Set(
-                    Object.keys(mtaData.stations).map(id => id.slice(0, -1))
-                  )];
-                  // Limit trains based on number of stations
-                  const maxTrains = baseStationIds.length <= 1 ? 4 : baseStationIds.length <= 2 ? 4 : 3;
-
-                  return baseStationIds.map(baseId => {
-                    const northStation = mtaData.stations[`${baseId}N`];
-                    const southStation = mtaData.stations[`${baseId}S`];
-                    const stationName = northStation?.name || southStation?.name || baseId;
-
-                    return (
-                      <div key={baseId} className="flex-1 flex flex-col">
-                        <h2 className="font-bold" style={{ fontSize: 'clamp(1rem, 2.5vh, 1.5rem)' }}>{stationName}</h2>
-
-                        {/* N/S side by side */}
-                        <div className="grid grid-cols-2 gap-2 flex-1">
-                          {/* Northbound direction */}
-                          <div className="flex flex-col">
-                            <h3 className="text-gray-400" style={{ fontSize: 'clamp(0.75rem, 2vh, 1rem)' }}>{northStation?.direction || "Uptown"}</h3>
-                            <div className="flex flex-col flex-1 gap-1">
-                              {northStation?.trains.slice(0, maxTrains).map((train, index) => (
-                                <div
-                                  key={index}
-                                  className="px-1 rounded bg-gray-700 flex items-center gap-1"
-                                >
-                                  <div className="flex items-center justify-center rounded-full font-bold flex-shrink-0"
-                                       style={{
-                                         width: '5vh',
-                                         height: '5vh',
-                                         fontSize: '3vh',
-                                         backgroundColor: subwayColors.lines[train.trainId as keyof typeof subwayColors.lines]?.hex_color || "#808183",
-                                         color: ["N", "Q", "R", "W"].includes(train.trainId) ? "#000000" : "#FFFFFF"
-                                       }}>
-                                    {train.trainId}
+                {groups.map(({ base, dirs }) => {
+                  const maxTrains = groups.length <= 2 ? 4 : 3;
+                  // Big minutes shrink when needed so every row fits the screen:
+                  // ~88vh to share once the time is shown, ~6vh per station
+                  // heading, ~5.5vh per alert ticker, ~1.5vh padding per row.
+                  const tickers = (activeAlerts.length > 0 ? 1 : 0) + (plannedAlerts.length > 0 ? 1 : 0);
+                  const rowVh = (88 - groups.length * 6 - tickers * 5.5) / (groups.length * maxTrains) - 1.5;
+                  const minutesFont = `clamp(1.5rem, ${Math.min(8, rowVh).toFixed(2)}vh, 4rem)`;
+                  return (
+                    <div key={base} className="flex-1 flex flex-col">
+                      <h2 className="font-bold" style={{ fontSize: "clamp(1rem, 2.5vh, 1.5rem)" }}>
+                        {stationName(base)}
+                      </h2>
+                      <div className={`grid ${dirs.length > 1 ? "grid-cols-2" : "grid-cols-1"} gap-2 flex-1`}>
+                        {dirs.map((dir) => {
+                          const station = mtaData.stations[base + dir];
+                          return (
+                            <div key={dir} className="flex flex-col">
+                              <h3 className="text-gray-400" style={{ fontSize: "clamp(0.75rem, 2vh, 1rem)" }}>
+                                {station?.direction || (dir === "N" ? "Uptown" : "Downtown")}
+                              </h3>
+                              <div className="flex flex-col flex-1 gap-1">
+                                {station?.trains.slice(0, maxTrains).map((train, index) => (
+                                  <div key={index} className="px-1 rounded bg-gray-700 flex items-center gap-1">
+                                    <Bullet line={train.trainId} size="5vh" fontSize="3vh" />
+                                    <div className="flex-1 min-w-0 overflow-hidden flex items-center">
+                                      <span className="leading-tight line-clamp-2" style={{ fontSize: "clamp(0.7rem, 1.8vh, 0.9rem)" }}>
+                                        {train.destination}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center flex-shrink-0">
+                                      <span className="font-bold leading-none py-1" style={{ fontSize: minutesFont }}>
+                                        {minutesAway(train.rawEta)}m
+                                      </span>
+                                    </div>
                                   </div>
-                                  <div className="flex-1 min-w-0 overflow-hidden flex items-center">
-                                    <span className="leading-tight line-clamp-2" style={{ fontSize: 'clamp(0.7rem, 1.8vh, 0.9rem)' }}>
-                                      {train.destination}
-                                    </span>
+                                ))}
+                                {(!station || station.trains.length === 0) && (
+                                  <div className="text-gray-500 py-2 flex-1 flex items-center" style={{ fontSize: "clamp(0.75rem, 2vh, 1rem)" }}>
+                                    No trains
                                   </div>
-                                  <div className="flex items-center flex-shrink-0">
-                                    <span className="font-bold" style={{ fontSize: 'clamp(1.5rem, 8vh, 4rem)' }}>
-                                      {train.rawEta < 60 ? "0" : Math.floor(train.rawEta / 60)}m
-                                    </span>
-                                  </div>
-                                </div>
-                              ))}
-                              {(!northStation || northStation.trains.length === 0) && (
-                                <div className="text-gray-500 py-2 flex-1 flex items-center" style={{ fontSize: 'clamp(0.75rem, 2vh, 1rem)' }}>No trains</div>
-                              )}
+                                )}
+                              </div>
                             </div>
-                          </div>
-
-                          {/* Southbound direction */}
-                          <div className="flex flex-col">
-                            <h3 className="text-gray-400" style={{ fontSize: 'clamp(0.75rem, 2vh, 1rem)' }}>{southStation?.direction || "Downtown"}</h3>
-                            <div className="flex flex-col flex-1 gap-1">
-                              {southStation?.trains.slice(0, maxTrains).map((train, index) => (
-                                <div
-                                  key={index}
-                                  className="px-1 rounded bg-gray-700 flex items-center gap-1"
-                                >
-                                  <div className="flex items-center justify-center rounded-full font-bold flex-shrink-0"
-                                       style={{
-                                         width: '5vh',
-                                         height: '5vh',
-                                         fontSize: '3vh',
-                                         backgroundColor: subwayColors.lines[train.trainId as keyof typeof subwayColors.lines]?.hex_color || "#808183",
-                                         color: ["N", "Q", "R", "W"].includes(train.trainId) ? "#000000" : "#FFFFFF"
-                                       }}>
-                                    {train.trainId}
-                                  </div>
-                                  <div className="flex-1 min-w-0 overflow-hidden flex items-center">
-                                    <span className="leading-tight line-clamp-2" style={{ fontSize: 'clamp(0.7rem, 1.8vh, 0.9rem)' }}>
-                                      {train.destination}
-                                    </span>
-                                  </div>
-                                  <div className="flex items-center flex-shrink-0">
-                                    <span className="font-bold" style={{ fontSize: 'clamp(1.5rem, 8vh, 4rem)' }}>
-                                      {train.rawEta < 60 ? "0" : Math.floor(train.rawEta / 60)}m
-                                    </span>
-                                  </div>
-                                </div>
-                              ))}
-                              {(!southStation || southStation.trains.length === 0) && (
-                                <div className="text-gray-500 py-2 flex-1 flex items-center" style={{ fontSize: 'clamp(0.75rem, 2vh, 1rem)' }}>No trains</div>
-                              )}
-                            </div>
-                          </div>
-                        </div>
+                          );
+                        })}
                       </div>
-                    );
-                  });
-                })()}
+                    </div>
+                  );
+                })}
               </div>
             ) : displayMode === "compact" ? (
-              // Compact mode - 2 columns, optimized for 800x480
+              // Compact: 2 columns, 800x480
               <div className="grid grid-cols-2 gap-3">
-                {/* Same content as portrait but in 2 columns */}
-                {(() => {
-                  const baseStationIds = [...new Set(
-                    Object.keys(mtaData.stations).map(id => id.slice(0, -1))
-                  )];
-
-                  return baseStationIds.map(baseId => {
-                    const northStation = mtaData.stations[`${baseId}N`];
-                    const southStation = mtaData.stations[`${baseId}S`];
-                    const stationName = northStation?.name || southStation?.name || baseId;
-
-                    return (
-                      <div key={baseId} className="text-xs">
-                        <h2 className="text-sm font-semibold mb-1">{stationName}</h2>
-
-                        {/* Northbound direction */}
-                        {northStation && (
-                          <div className="mb-2">
-                            <h3 className="text-xs font-medium mb-1">{northStation.direction}</h3>
-                            <ul
-                              className="space-y-1 cursor-pointer"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                toggleTimeFormat(`${baseId}N`);
-                              }}
-                            >
-                              {northStation.trains.slice(0, 2).map((train, index) => (
-                                <li
-                                  key={index}
-                                  className="p-1 rounded bg-gray-600 flex items-center gap-1"
-                                >
-                                  <div className="inline-flex items-center justify-center w-5 h-5 rounded-full font-bold text-xs"
-                                       style={{
-                                         backgroundColor: subwayColors.lines[train.trainId as keyof typeof subwayColors.lines]?.hex_color || "#808183",
-                                         color: ["N", "Q", "R", "W"].includes(train.trainId) ? "#000000" : "#FFFFFF"
-                                       }}>
-                                    {train.trainId}
-                                  </div>
-                                  <div className="flex-1 min-w-0">
-                                    <p className="text-xs truncate">
-                                      {train.destination}
-                                    </p>
-                                  </div>
-                                  <div className="text-center">
-                                    <p className="text-sm font-bold">
-                                      {showTimeFormat.has(`${baseId}N`)
-                                        ? formatArrivalTime(train.rawEta)
-                                        : `${train.rawEta < 60 ? "0" : Math.floor(train.rawEta / 60)}m`
-                                      }
-                                    </p>
-                                  </div>
-                                </li>
-                              ))}
-                            </ul>
-                          </div>
-                        )}
-
-                        {/* Southbound direction */}
-                        {southStation && (
-                          <div>
-                            <h3 className="text-xs font-medium mb-1">{southStation.direction}</h3>
-                            <ul
-                              className="space-y-1 cursor-pointer"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                toggleTimeFormat(`${baseId}S`);
-                              }}
-                            >
-                              {southStation.trains.slice(0, 2).map((train, index) => (
-                                <li
-                                  key={index}
-                                  className="p-1 rounded bg-gray-600 flex items-center gap-1"
-                                >
-                                  <div className="inline-flex items-center justify-center w-5 h-5 rounded-full font-bold text-xs"
-                                       style={{
-                                         backgroundColor: subwayColors.lines[train.trainId as keyof typeof subwayColors.lines]?.hex_color || "#808183",
-                                         color: ["N", "Q", "R", "W"].includes(train.trainId) ? "#000000" : "#FFFFFF"
-                                       }}>
-                                    {train.trainId}
-                                  </div>
-                                  <div className="flex-1 min-w-0">
-                                    <p className="text-xs truncate">
-                                      {train.destination}
-                                    </p>
-                                  </div>
-                                  <div className="text-center">
-                                    <p className="text-sm font-bold">
-                                      {showTimeFormat.has(`${baseId}S`)
-                                        ? formatArrivalTime(train.rawEta)
-                                        : `${train.rawEta < 60 ? "0" : Math.floor(train.rawEta / 60)}m`
-                                      }
-                                    </p>
-                                  </div>
-                                </li>
-                              ))}
-                            </ul>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  });
-                })()}
-              </div>
-            ) : (
-              // Normal mode - single column, large text
-              <div>
-                {Object.entries(mtaData.stations)
-                  .sort(([a], [b]) => {
-                    // Sort so northbound (N) appears before southbound (S)
-                    const aDir = a.slice(-1);
-                    const bDir = b.slice(-1);
-                    if (aDir === 'N' && bDir === 'S') return -1;
-                    if (aDir === 'S' && bDir === 'N') return 1;
-                    return 0;
-                  })
-                  .map(([stationId, stationData]) => (
-                  <div key={stationId} className="mb-8">
-                    <h2 className="text-xl font-semibold mb-4">{stationData.name} ({stationData.direction})</h2>
-                    <ul
-                      className="space-y-2 cursor-pointer"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        toggleTimeFormat(stationId);
-                      }}
-                    >
-                      {stationData.trains.slice(0, MAX_NUM).map((train, index) => (
-                        <li
-                          key={index}
-                          className="p-2 rounded bg-gray-600 flex items-center gap-3"
-                        >
-                          <TrainBullet line={train.trainId} />
-                          <div className="flex-1">
-                            <p className="text-lg">
-                              {train.destination}
-                            </p>
-                          </div>
-                          <div className="text-center">
-                            {showTimeFormat.has(stationId) ? (
-                              <p className="text-2xl font-bold">
-                                {formatArrivalTime(train.rawEta)}
-                              </p>
-                            ) : (
-                              <>
-                                <p className="text-2xl font-bold">
-                                  {train.rawEta < 60 ? "0" : Math.floor(train.rawEta / 60)}
-                                </p>
-                                <p className="text-xs">
-                                  min
-                                </p>
-                              </>
-                            )}
-                          </div>
-                        </li>
-                      ))}
-                    </ul>
+                {groups.map(({ base, dirs }) => (
+                  <div key={base} className="text-xs">
+                    <h2 className="text-sm font-semibold mb-1">{stationName(base)}</h2>
+                    {dirs.map((dir) => {
+                      const id = base + dir;
+                      const station = mtaData.stations[id];
+                      if (!station) return null;
+                      return (
+                        <div key={dir} className="mb-2">
+                          <h3 className="text-xs font-medium mb-1">{station.direction}</h3>
+                          <ul
+                            className="space-y-1 cursor-pointer"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleTimeFormat(id);
+                            }}
+                          >
+                            {station.trains.slice(0, 2).map((train, index) => (
+                              <li key={index} className="p-1 rounded bg-gray-600 flex items-center gap-1">
+                                <Bullet line={train.trainId} size="1.25rem" fontSize="0.75rem" />
+                                <div className="flex-1 min-w-0">
+                                  <p className="text-xs truncate">{train.destination}</p>
+                                </div>
+                                <div className="text-center">
+                                  <p className="text-sm font-bold">
+                                    {showTimeFormat.has(id) ? formatArrivalTime(train.rawEta) : `${minutesAway(train.rawEta)}m`}
+                                  </p>
+                                </div>
+                              </li>
+                            ))}
+                            {station.trains.length === 0 && <li className="text-gray-500">No trains</li>}
+                          </ul>
+                        </div>
+                      );
+                    })}
                   </div>
                 ))}
               </div>
-            )
-          ) : (
-            <p>Loading data...</p>
-          )}
+            ) : (
+              // Normal: one column, large text
+              <div>
+                {config.stations.map((stationId) => {
+                  const station = mtaData.stations[stationId];
+                  if (!station) return null;
+                  return (
+                    <div key={stationId} className="mb-8">
+                      <h2 className="text-xl font-semibold mb-4">
+                        {station.name} ({station.direction})
+                      </h2>
+                      <ul
+                        className="space-y-2 cursor-pointer"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleTimeFormat(stationId);
+                        }}
+                      >
+                        {station.trains.slice(0, MAX_NUM).map((train, index) => (
+                          <li key={index} className="p-2 rounded bg-gray-600 flex items-center gap-3">
+                            <Bullet line={train.trainId} size="2rem" fontSize="0.875rem" />
+                            <div className="flex-1">
+                              <p className="text-lg">{train.destination}</p>
+                            </div>
+                            <div className="text-center">
+                              {showTimeFormat.has(stationId) ? (
+                                <p className="text-2xl font-bold">{formatArrivalTime(train.rawEta)}</p>
+                              ) : (
+                                <>
+                                  <p className="text-2xl font-bold">{minutesAway(train.rawEta)}</p>
+                                  <p className="text-xs">min</p>
+                                </>
+                              )}
+                            </div>
+                          </li>
+                        ))}
+                        {station.trains.length === 0 && <li className="text-gray-500">No trains</li>}
+                      </ul>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </main>
       </div>
 
-      {/* Debug overlay - always visible for now */}
-      <div className="fixed bottom-0 left-0 right-0 bg-black/90 text-green-400 p-2 text-xs font-mono z-50">
-        <div>BUILD: 2024-v1 | Viewport: {viewportSize.width}x{viewportSize.height}</div>
-        <div>Mode: {displayMode}</div>
-        <div>5vh = {Math.round(viewportSize.height * 0.05)}px | 8vh = {Math.round(viewportSize.height * 0.08)}px</div>
+      {offline && (
+        <div className="fixed bottom-1 right-2 text-xs text-gray-500" title="Can't reach the server; showing the last settings">
+          offline
+        </div>
+      )}
+
+      {showDebug && (
+        <div className="fixed bottom-0 left-0 right-0 bg-black/90 text-green-400 p-2 text-xs font-mono z-50">
+          <div>Viewport: {viewportSize.width}x{viewportSize.height} | zoom {config.zoom}%</div>
+          <div>Mode: {displayMode} | stations: {stationsKey}</div>
+          <div>
+            5vh = {Math.round(viewportSize.height * 0.05)}px | 8vh = {Math.round(viewportSize.height * 0.08)}px
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Service alerts
+
+function AlertTicker({
+  alerts,
+  className,
+  icon,
+  onOpen,
+}: {
+  alerts: ServiceAlert[];
+  className: string;
+  icon: string;
+  onOpen: (alert: ServiceAlert) => void;
+}) {
+  if (alerts.length === 0) return null;
+  const item = (alert: ServiceAlert, key: string) => (
+    <span
+      key={key}
+      className="inline-block mr-16"
+      onClick={(e) => {
+        e.stopPropagation();
+        onOpen(alert);
+      }}
+    >
+      <span className="font-semibold">{alert.affectedLines.length > 0 && `[${alert.affectedLines.join(",")}] `}</span>
+      <span>{alert.headerText}</span>
+    </span>
+  );
+  return (
+    <div
+      className={`${className} text-white px-3 py-2 rounded text-base overflow-hidden relative cursor-pointer`}
+      onClick={(e) => {
+        e.stopPropagation();
+        onOpen(alerts[0]);
+      }}
+    >
+      <div className="flex items-center gap-2">
+        <span className="font-bold flex-shrink-0">{icon}</span>
+        <div className="flex-1 overflow-hidden relative">
+          {/* Listed twice so the scroll loops seamlessly */}
+          <div className="animate-scroll whitespace-nowrap">
+            {alerts.map((a) => item(a, a.id))}
+            {alerts.map((a) => item(a, `${a.id}-dup`))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function AlertModal({ alert, onClose }: { alert: ServiceAlert; onClose: () => void }) {
+  const fmt = (secs: number) =>
+    new Date(secs * 1000).toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  return (
+    <div className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4" onClick={onClose}>
+      <div
+        className={`${alert.isPlanned ? "bg-blue-600" : "bg-red-600"} text-white p-6 rounded-lg max-w-md w-full max-h-[80vh] overflow-y-auto`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start gap-3 mb-4">
+          <span className="text-2xl">{alert.isPlanned ? "🔧" : "⚠"}</span>
+          <div>
+            {alert.affectedLines.length > 0 && (
+              <div className="flex gap-1 mb-2">
+                {alert.affectedLines.map((line) => (
+                  <Bullet key={line} line={line} size="1.5rem" fontSize="0.75rem" />
+                ))}
+              </div>
+            )}
+            <h3 className="text-lg font-bold">{alert.headerText}</h3>
+          </div>
+        </div>
+        <p className="text-base leading-relaxed whitespace-pre-wrap">{alert.descriptionText}</p>
+        {alert.activePeriod?.start && (
+          <p className="mt-4 text-sm opacity-80">
+            {fmt(alert.activePeriod.start)}
+            {alert.activePeriod.end && <> - {fmt(alert.activePeriod.end)}</>}
+          </p>
+        )}
+        <p className="mt-4 text-center text-sm opacity-60" onClick={onClose}>
+          Tap anywhere to close
+        </p>
       </div>
     </div>
   );

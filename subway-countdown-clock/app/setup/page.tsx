@@ -1,413 +1,443 @@
 "use client";
-import { useState, useEffect } from "react";
-import { useRouter } from "next/navigation";
-import stationData from "../../pages/api/station-data.json";
+// Setup, on a phone or laptop: enter the code the clock shows, then choose
+// stations and display settings. Saving sends them to the clock, which picks
+// them up within about 15 seconds.
 
-// Subway lines grouped by service
-const LINE_GROUPS = {
-  "A/C/E": ["A", "C", "E"],
-  "B/D/F/M": ["B", "D", "F", "M"],
-  "N/Q/R/W": ["N", "Q", "R", "W"],
-  "1/2/3": ["1", "2", "3"],
-  "4/5/6": ["4", "5", "6"],
-  "7": ["7"],
-  "L": ["L"],
-  "G": ["G"],
-  "J/Z": ["J", "Z"],
-  "S": ["S"],
-};
+import { useEffect, useMemo, useState } from "react";
+import stationList from "../lib/stations.json";
+import { Bullet } from "../lib/lines";
+import {
+  type ClockConfig,
+  DEFAULT_CONFIG,
+  DISPLAY_MODES,
+  groupStations,
+  normalizeConfig,
+} from "../lib/config";
 
-type Station = {
-  stop_id: string;
-  stop_name: string;
-  stop_lat: string;
-  stop_lon: string;
-};
+type Station = { id: string; name: string; borough: string; lines: string[]; north: string; south: string };
+const STATIONS = stationList as Station[];
+const BY_ID = new Map(STATIONS.map((s) => [s.id, s]));
+const LINES = ["1", "2", "3", "4", "5", "6", "7", "A", "C", "E", "B", "D", "F", "M", "G", "J", "Z", "L", "N", "Q", "R", "W", "S", "SI"];
+const CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+const EDIT_KEY = "clockEditKey";
+const MAX_RESULTS = 60;
+
+async function post(path: string, body?: unknown) {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(data.error || `Something went wrong (${res.status})`), { status: res.status });
+  return data;
+}
+
+/** "Uptown", "Manhattan"... or null for a direction no train leaves in (the last stop). */
+function directionLabel(station: Station | undefined, dir: "N" | "S"): string | null {
+  const label = station ? (dir === "N" ? station.north : station.south) : "";
+  if (/^last stop$/i.test(label)) return null;
+  return label || (dir === "N" ? "Northbound" : "Southbound");
+}
+
+// Search words: "times sq 42" matches "Times Sq-42 St"; "ave"/"street" work too.
+function words(s: string) {
+  return s
+    .toLowerCase()
+    .replace(/\bavenue\b|\bave\b/g, "av")
+    .replace(/\bstreet\b/g, "st")
+    .replace(/\bsquare\b/g, "sq")
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+const SEARCH_INDEX = STATIONS.map((s) => words(`${s.name} ${s.borough}`).join(" "));
 
 export default function SetupPage() {
-  const router = useRouter();
-  const [selectedLine, setSelectedLine] = useState<string | null>(null);
-  const [selectedStations, setSelectedStations] = useState<string[]>([]);
-  const [showSaved, setShowSaved] = useState(false);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [displayMode, setDisplayMode] = useState<"normal" | "compact" | "portrait">("portrait");
-  const [zoom, setZoom] = useState(100);
+  const [phase, setPhase] = useState<"loading" | "link" | "edit">("loading");
+  const [linkError, setLinkError] = useState("");
+  const [initialCode, setInitialCode] = useState("");
+  const [saved, setSaved] = useState<ClockConfig | null>(null); // what the clock has now
 
-  // Load saved stations, display mode, and zoom from localStorage
+  async function claim(code: string) {
+    try {
+      const data = await post(`/api/pair/${encodeURIComponent(code.trim().toUpperCase())}`);
+      localStorage.setItem(EDIT_KEY, data.editKey);
+      window.history.replaceState(null, "", window.location.pathname); // so a reload doesn't reuse the code
+      setSaved(data.config ? normalizeConfig(data.config) : null);
+      setLinkError("");
+      setPhase("edit");
+    } catch (err) {
+      setLinkError((err as Error).message);
+      setPhase("link");
+    }
+  }
+
+  // On open: a ?code= from the clock's QR code, else this browser's saved link.
+  async function start() {
+    const code = new URLSearchParams(window.location.search).get("code");
+    if (code) {
+      setInitialCode(code.toUpperCase());
+      claim(code);
+    } else if (localStorage.getItem(EDIT_KEY)) {
+      post("/api/edit", { editKey: localStorage.getItem(EDIT_KEY) })
+        .then((data) => {
+          setSaved(data.config ? normalizeConfig(data.config) : null);
+          setPhase("edit");
+        })
+        .catch((err) => {
+          if (err.status === 403) {
+            localStorage.removeItem(EDIT_KEY);
+            setLinkError("This browser isn't linked to a clock any more. Enter a new code.");
+          } else setLinkError(err.message);
+          setPhase("link");
+        });
+    } else setPhase("link");
+  }
   useEffect(() => {
-    const saved = localStorage.getItem("selectedStations");
-    if (saved) {
-      setSelectedStations(saved.split(","));
-    }
-    const savedDisplayMode = localStorage.getItem("displayMode");
-    if (savedDisplayMode === "compact" || savedDisplayMode === "portrait" || savedDisplayMode === "normal") {
-      setDisplayMode(savedDisplayMode);
-    }
-    // Default is already "portrait" from useState
-    const savedZoom = localStorage.getItem("zoom");
-    if (savedZoom) {
-      const zoomValue = parseInt(savedZoom, 10);
-      if (zoomValue >= 50 && zoomValue <= 200) {
-        setZoom(zoomValue);
-      }
-    }
+    start();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Map line groups to station ID prefixes
-  // MTA uses different prefixes for different subway divisions
-  const LINE_PREFIX_MAP: Record<string, string[]> = {
-    "1/2/3": ["1", "2", "3"],  // 1xx, 2xx, 3xx stations (1/2/3 lines share stations)
-    "4/5/6": ["4", "5", "6"],  // 4xx, 5xx, 6xx stations
-    "7": ["7"],                // 7xx stations
-    "A/C/E": ["A"],            // Axx stations
-    "B/D/F/M": ["B", "D", "F", "M"],  // B, D, F, M prefixed stations
-    "N/Q/R/W": ["N", "Q", "R"],       // N, Q, R prefixed stations
-    "G": ["G"],                // Gxx stations
-    "J/Z": ["J", "M"],         // J/Z share stations with M line in some areas
-    "L": ["L"],                // Lxx stations
-    "S": ["S", "H"],           // Shuttle lines (S and H prefixes)
-  };
-
-  // Get stations for selected line
-  const getStationsForLine = (lineGroup: string) => {
-    // Get base stations (without N/S suffix) that serve these lines
-    const stations: Station[] = [];
-    const prefixes = LINE_PREFIX_MAP[lineGroup] || [];
-
-    Object.entries(stationData).forEach(([id, station]) => {
-      // Skip entries with N/S suffix (platform-specific)
-      if (id.endsWith("N") || id.endsWith("S")) return;
-
-      // Check if station ID starts with any of the valid prefixes for this line group
-      const matchesLine = prefixes.some(prefix => {
-        if (prefix.length === 1 && /[0-9]/.test(prefix)) {
-          // Numeric prefix (e.g., "1" matches "101", "123", etc.)
-          return id.startsWith(prefix);
-        } else {
-          // Letter prefix (e.g., "A" matches "A02", "A15", etc.)
-          return id.startsWith(prefix);
-        }
-      });
-
-      if (matchesLine) {
-        stations.push(station as Station);
-      }
-    });
-
-    // Sort stations by name for easier browsing
-    return stations.sort((a, b) => a.stop_name.localeCompare(b.stop_name));
-  };
-
-  const toggleStation = (baseStationId: string, direction: "N" | "S") => {
-    const stationId = baseStationId + direction;
-    setSelectedStations(prev => {
-      if (prev.includes(stationId)) {
-        return prev.filter(id => id !== stationId);
-      } else {
-        return [...prev, stationId];
-      }
-    });
-  };
-
-  const isStationSelected = (baseStationId: string, direction: "N" | "S") => {
-    return selectedStations.includes(baseStationId + direction);
-  };
-
-  const moveStation = (index: number, direction: "up" | "down") => {
-    setSelectedStations(prev => {
-      const newArr = [...prev];
-      const newIndex = direction === "up" ? index - 1 : index + 1;
-      if (newIndex < 0 || newIndex >= newArr.length) return prev;
-      [newArr[index], newArr[newIndex]] = [newArr[newIndex], newArr[index]];
-      return newArr;
-    });
-  };
-
-  const saveConfiguration = () => {
-    // Allow saving even with no stations selected (just saving display mode)
-    if (selectedStations.length > 0) {
-      localStorage.setItem("selectedStations", selectedStations.join(","));
-    }
-    localStorage.setItem("displayMode", displayMode);
-    localStorage.setItem("zoom", String(zoom));
-    setShowSaved(true);
-    setTimeout(() => {
-      router.push("/");
-    }, 1500);
-  };
-
-  const goBack = () => {
-    if (selectedLine) {
-      setSelectedLine(null);
-    } else {
-      router.push("/");
-    }
-  };
-
-  if (showSaved) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-green-600">
-        <div className="text-center">
-          <h1 className="text-4xl font-bold text-white mb-4">✓ Saved!</h1>
-          <p className="text-xl text-white">Returning to display...</p>
-        </div>
-      </div>
-    );
+  function unlink() {
+    if (!window.confirm("Unlink this browser from the clock? You'll need a new code from the clock to change it again.")) return;
+    localStorage.removeItem(EDIT_KEY);
+    setSaved(null);
+    setLinkError("");
+    setInitialCode("");
+    setPhase("link");
   }
-
-  if (!selectedLine) {
-    // Line selection screen
-    return (
-      <div className="min-h-screen p-6 bg-gray-900 text-white relative">
-        {/* Save & Close button at top */}
-        <button
-          onClick={saveConfiguration}
-          className="fixed top-4 right-4 bg-green-600 hover:bg-green-700 active:bg-green-500 text-white p-3 rounded-full text-xl font-bold z-10 w-12 h-12 flex items-center justify-center"
-        >
-          ✕
-        </button>
-        <div className="max-w-2xl mx-auto">
-          <h1 className="text-3xl font-bold mb-8 text-center">Select Subway Line</h1>
-
-          <div className="grid grid-cols-2 gap-4 mb-8">
-            {Object.entries(LINE_GROUPS).map(([groupName, lines]) => (
-              <button
-                key={groupName}
-                onClick={() => setSelectedLine(groupName)}
-                className="bg-blue-600 hover:bg-blue-700 active:bg-blue-800 p-8 rounded-lg text-2xl font-bold transition-colors"
-              >
-                {groupName}
-              </button>
-            ))}
-          </div>
-
-          <div className="mt-8 p-4 bg-gray-800 rounded-lg">
-            <h2 className="text-lg font-semibold mb-4">Display Mode</h2>
-            <div className="grid grid-cols-3 gap-3 mb-6">
-              <button
-                onClick={() => setDisplayMode("normal")}
-                className={`p-5 rounded-lg text-base font-semibold transition-colors ${
-                  displayMode === "normal"
-                    ? "bg-blue-600 hover:bg-blue-700"
-                    : "bg-gray-700 hover:bg-gray-600"
-                }`}
-              >
-                {displayMode === "normal" ? "✓ " : ""}Normal
-                <div className="text-xs font-normal mt-1">Larger</div>
-              </button>
-              <button
-                onClick={() => setDisplayMode("compact")}
-                className={`p-5 rounded-lg text-base font-semibold transition-colors ${
-                  displayMode === "compact"
-                    ? "bg-blue-600 hover:bg-blue-700"
-                    : "bg-gray-700 hover:bg-gray-600"
-                }`}
-              >
-                {displayMode === "compact" ? "✓ " : ""}Compact
-                <div className="text-xs font-normal mt-1">800x480</div>
-              </button>
-              <button
-                onClick={() => setDisplayMode("portrait")}
-                className={`p-5 rounded-lg text-base font-semibold transition-colors ${
-                  displayMode === "portrait"
-                    ? "bg-blue-600 hover:bg-blue-700"
-                    : "bg-gray-700 hover:bg-gray-600"
-                }`}
-              >
-                {displayMode === "portrait" ? "✓ " : ""}Portrait
-                <div className="text-xs font-normal mt-1">480x800</div>
-              </button>
-            </div>
-
-            <h2 className="text-lg font-semibold mb-4">Zoom Level: {zoom}%</h2>
-            <div className="flex items-center gap-4">
-              <button
-                onClick={() => setZoom(Math.max(50, zoom - 10))}
-                className="bg-gray-700 hover:bg-gray-600 p-4 rounded-lg text-xl font-bold min-w-[60px]"
-              >
-                -
-              </button>
-              <input
-                type="range"
-                min="50"
-                max="200"
-                step="10"
-                value={zoom}
-                onChange={(e) => setZoom(parseInt(e.target.value, 10))}
-                className="flex-1 h-3 bg-gray-700 rounded-lg appearance-none cursor-pointer"
-              />
-              <button
-                onClick={() => setZoom(Math.min(200, zoom + 10))}
-                className="bg-gray-700 hover:bg-gray-600 p-4 rounded-lg text-xl font-bold min-w-[60px]"
-              >
-                +
-              </button>
-            </div>
-            <div className="flex justify-between text-sm text-gray-400 mt-2">
-              <span>50%</span>
-              <button
-                onClick={() => setZoom(100)}
-                className="text-blue-400 hover:text-blue-300"
-              >
-                Reset to 100%
-              </button>
-              <span>200%</span>
-            </div>
-          </div>
-
-          <div className="mt-4 p-4 bg-gray-800 rounded-lg">
-            <h2 className="text-lg font-semibold mb-2">Selected Stations ({selectedStations.length})</h2>
-            {selectedStations.length > 0 ? (
-              <div className="text-sm space-y-2">
-                {selectedStations.map((id, index) => {
-                  const baseId = id.slice(0, -1);
-                  const direction = id.slice(-1);
-                  const station = stationData[baseId as keyof typeof stationData] as Station | undefined;
-                  const stationName = station?.stop_name || baseId;
-                  const directionLabel = direction === 'N' ? 'Northbound' : 'Southbound';
-
-                  return (
-                    <div key={id} className="flex items-center gap-2 bg-gray-700 p-2 rounded">
-                      <div className="flex flex-col">
-                        <button
-                          onClick={() => moveStation(index, "up")}
-                          disabled={index === 0}
-                          className={`text-lg leading-none ${index === 0 ? 'text-gray-600' : 'text-gray-300 hover:text-white'}`}
-                        >
-                          ▲
-                        </button>
-                        <button
-                          onClick={() => moveStation(index, "down")}
-                          disabled={index === selectedStations.length - 1}
-                          className={`text-lg leading-none ${index === selectedStations.length - 1 ? 'text-gray-600' : 'text-gray-300 hover:text-white'}`}
-                        >
-                          ▼
-                        </button>
-                      </div>
-                      <span className="flex-1">{stationName} - {directionLabel}</span>
-                      <button
-                        onClick={() => setSelectedStations(prev => prev.filter(s => s !== id))}
-                        className="text-red-400 hover:text-red-300 px-2 py-1 text-lg"
-                      >
-                        ✕
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            ) : (
-              <p className="text-gray-400 text-sm">No stations selected yet</p>
-            )}
-          </div>
-
-          <div className="grid grid-cols-2 gap-4 mt-8">
-            <button
-              onClick={goBack}
-              className="bg-gray-700 hover:bg-gray-600 p-6 rounded-lg text-xl font-semibold"
-            >
-              ← Back
-            </button>
-            <button
-              onClick={saveConfiguration}
-              className="bg-green-600 hover:bg-green-700 p-6 rounded-lg text-xl font-semibold"
-            >
-              Save & Go
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // Station selection screen
-  const allStations = getStationsForLine(selectedLine);
-
-  // Filter stations based on search query
-  const filteredStations = searchQuery.trim()
-    ? allStations.filter(station =>
-        station.stop_name.toLowerCase().includes(searchQuery.toLowerCase())
-      )
-    : allStations;
 
   return (
-    <div className="min-h-screen p-6 bg-gray-900 text-white relative">
-      {/* Save & Close button at top */}
-      <button
-        onClick={saveConfiguration}
-        className="fixed top-4 right-4 bg-green-600 hover:bg-green-700 active:bg-green-500 text-white p-3 rounded-full text-xl font-bold z-10 w-12 h-12 flex items-center justify-center"
+    <div className="min-h-screen bg-gray-900 text-white">
+      {phase === "loading" && <p className="p-8 text-center text-gray-400">Loading…</p>}
+      {phase === "link" && <LinkScreen initialCode={initialCode} error={linkError} onSubmit={claim} />}
+      {phase === "edit" && <Editor saved={saved} onSaved={setSaved} onUnlink={unlink} />}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Step 1: enter the clock's code
+
+function LinkScreen({ initialCode, error, onSubmit }: { initialCode: string; error: string; onSubmit: (code: string) => Promise<void> }) {
+  const [code, setCode] = useState(initialCode);
+  const [busy, setBusy] = useState(false);
+
+  async function submit(value: string) {
+    if (value.length !== 4 || busy) return;
+    setBusy(true);
+    await onSubmit(value);
+    setBusy(false);
+  }
+
+  return (
+    <div className="max-w-md mx-auto px-6 py-12">
+      <h1 className="text-3xl font-bold mb-2">Set up your clock</h1>
+      <p className="text-gray-400 mb-8">
+        Enter the 4-character code shown on the clock. No code showing? Tap the clock, then tap ⚙️.
+      </p>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit(code);
+        }}
       >
-        ✕
-      </button>
-      <div className="max-w-2xl mx-auto">
-        <h1 className="text-2xl font-bold mb-2 text-center">{selectedLine} Line Stations</h1>
-        <p className="text-center text-gray-400 mb-4">Tap direction to add/remove</p>
-
-        {/* Search input with virtual keyboard */}
-        <div className="mb-6">
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search stations..."
-            className="w-full p-4 text-xl bg-gray-800 border-2 border-gray-600 rounded-lg focus:border-blue-500 focus:outline-none"
-          />
-          {searchQuery && (
-            <button
-              onClick={() => setSearchQuery("")}
-              className="mt-2 px-6 py-3 bg-gray-700 hover:bg-gray-600 rounded-lg text-lg"
-            >
-              Clear Search
-            </button>
-          )}
-        </div>
-
-        {filteredStations.length === 0 && (
-          <p className="text-center text-gray-400 my-8">No stations found</p>
-        )}
-
-        <div className="space-y-4 mb-8">
-          {filteredStations.map((station) => {
-            const baseId = station.stop_id;
-            const northSelected = isStationSelected(baseId, "N");
-            const southSelected = isStationSelected(baseId, "S");
-
-            return (
-              <div key={baseId} className="bg-gray-800 rounded-lg p-4">
-                <h3 className="font-semibold mb-3 text-lg">{station.stop_name}</h3>
-                <div className="grid grid-cols-2 gap-3">
-                  <button
-                    onClick={() => toggleStation(baseId, "N")}
-                    className={`p-6 rounded-lg text-lg font-semibold transition-colors ${
-                      northSelected
-                        ? "bg-green-600 hover:bg-green-700"
-                        : "bg-gray-700 hover:bg-gray-600"
-                    }`}
-                  >
-                    {northSelected ? "✓ " : ""}Northbound
-                  </button>
-                  <button
-                    onClick={() => toggleStation(baseId, "S")}
-                    className={`p-6 rounded-lg text-lg font-semibold transition-colors ${
-                      southSelected
-                        ? "bg-green-600 hover:bg-green-700"
-                        : "bg-gray-700 hover:bg-gray-600"
-                    }`}
-                  >
-                    {southSelected ? "✓ " : ""}Southbound
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-
+        <input
+          value={code}
+          onChange={(e) => {
+            const v = [...e.target.value.toUpperCase()].filter((c) => CODE_ALPHABET.includes(c)).join("").slice(0, 4);
+            setCode(v);
+            if (v.length === 4) submit(v);
+          }}
+          autoFocus
+          autoComplete="off"
+          autoCapitalize="characters"
+          spellCheck={false}
+          inputMode="text"
+          aria-label="Code from the clock"
+          placeholder="7K3P"
+          className="w-full bg-black border-2 border-gray-600 focus:border-blue-500 outline-none rounded-xl text-center font-mono font-bold text-5xl tracking-[0.3em] py-5 placeholder:text-gray-700"
+        />
         <button
-          onClick={goBack}
-          className="w-full bg-gray-700 hover:bg-gray-600 p-6 rounded-lg text-xl font-semibold"
+          type="submit"
+          disabled={code.length !== 4 || busy}
+          className="mt-4 w-full bg-blue-600 enabled:hover:bg-blue-700 disabled:opacity-40 rounded-xl py-4 text-lg font-semibold"
         >
-          ← Back to Lines
+          {busy ? "Linking…" : "Link to clock"}
         </button>
+      </form>
+      {error && <p className="mt-4 text-red-400">{error}</p>}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Step 2: choose stations and display settings
+
+function Editor({ saved, onSaved, onUnlink }: { saved: ClockConfig | null; onSaved: (c: ClockConfig) => void; onUnlink: () => void }) {
+  const [draft, setDraft] = useState<ClockConfig>(saved ?? DEFAULT_CONFIG);
+  const [status, setStatus] = useState<{ kind: "ok" | "err" | "busy"; text: string } | null>(null);
+
+  const dirty = JSON.stringify(draft) !== JSON.stringify(saved ?? DEFAULT_CONFIG) || !saved;
+  const groups = groupStations(draft.stations);
+  // Changes are functions of the latest draft, so quick taps don't undo each other.
+  const update = (change: (d: ClockConfig) => Partial<ClockConfig>) => {
+    setDraft((d) => ({ ...d, ...change(d) }));
+    setStatus(null);
+  };
+
+  function toggle(id: string) {
+    update((d) => ({
+      stations: d.stations.includes(id) ? d.stations.filter((s) => s !== id) : [...d.stations, id],
+    }));
+  }
+
+  function moveGroup(index: number, by: -1 | 1) {
+    update((d) => {
+      const g = groupStations(d.stations);
+      const j = index + by;
+      if (j < 0 || j >= g.length) return {};
+      [g[index], g[j]] = [g[j], g[index]];
+      return { stations: g.flatMap(({ base, dirs }) => dirs.map((dir) => base + dir)) };
+    });
+  }
+
+  async function save() {
+    setStatus({ kind: "busy", text: "Saving…" });
+    try {
+      const data = await post("/api/edit", { editKey: localStorage.getItem(EDIT_KEY), config: draft });
+      const c = normalizeConfig(data.config);
+      onSaved(c);
+      setDraft(c);
+      setStatus({ kind: "ok", text: "Saved ✓ Your clock will update within 15 seconds." });
+    } catch (err) {
+      setStatus({ kind: "err", text: (err as Error).message });
+    }
+  }
+
+  return (
+    <div className="max-w-xl mx-auto px-4 pt-6 pb-36">
+      <header className="flex items-baseline justify-between mb-6">
+        <h1 className="text-2xl font-bold">Your clock</h1>
+        <span className="text-sm text-green-400">● Linked</span>
+      </header>
+
+      {/* What's on the clock */}
+      <section className="mb-8">
+        <h2 className="text-lg font-semibold mb-3">Stations on the clock</h2>
+        {groups.length === 0 ? (
+          <p className="text-gray-400 bg-gray-800 rounded-lg p-4">None yet. Add one below.</p>
+        ) : (
+          <ol className="space-y-2">
+            {groups.map(({ base, dirs }, i) => {
+              const st = BY_ID.get(base);
+              return (
+                <li key={base} className="bg-gray-800 rounded-lg p-3 flex items-center gap-3">
+                  <div className="flex flex-col">
+                    <button
+                      onClick={() => moveGroup(i, -1)}
+                      disabled={i === 0}
+                      aria-label="Move up"
+                      className="px-2 text-lg leading-none text-gray-300 disabled:text-gray-700"
+                    >
+                      ▲
+                    </button>
+                    <button
+                      onClick={() => moveGroup(i, 1)}
+                      disabled={i === groups.length - 1}
+                      aria-label="Move down"
+                      className="px-2 text-lg leading-none text-gray-300 disabled:text-gray-700"
+                    >
+                      ▼
+                    </button>
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-semibold">{st?.name || base}</span>
+                      <span className="flex gap-1">
+                        {st?.lines.map((l) => <Bullet key={l} line={l} size="1.25rem" />)}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-2 mt-2">
+                      {dirs.map((d) => (
+                        <button
+                          key={d}
+                          onClick={() => toggle(base + d)}
+                          className="text-sm bg-gray-700 hover:bg-gray-600 rounded-full pl-3 pr-2 py-1"
+                          aria-label={`Remove ${directionLabel(st, d) ?? d}`}
+                        >
+                          {directionLabel(st, d) ?? (d === "N" ? "Northbound" : "Southbound")} <span className="text-gray-400 ml-1">✕</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
+        )}
+        {draft.displayMode === "portrait" && groups.length > 3 && (
+          <p className="text-sm text-yellow-300 mt-2">Portrait mode fits about 3 stations; more will be cramped.</p>
+        )}
+      </section>
+
+      <StationPicker selected={draft.stations} onToggle={toggle} />
+
+      {/* Display settings */}
+      <section className="mt-10">
+        <h2 className="text-lg font-semibold mb-3">Display</h2>
+        <div className="grid grid-cols-3 gap-2 mb-6">
+          {DISPLAY_MODES.map((m) => (
+            <button
+              key={m.id}
+              onClick={() => update(() => ({ displayMode: m.id }))}
+              className={`rounded-lg p-3 text-left ${draft.displayMode === m.id ? "bg-blue-600" : "bg-gray-800 hover:bg-gray-700"}`}
+            >
+              <div className="font-semibold">{m.label}</div>
+              <div className="text-xs opacity-75 mt-1">{m.hint}</div>
+            </button>
+          ))}
+        </div>
+
+        <label className="block font-semibold mb-2" htmlFor="zoom">
+          Text size: {draft.zoom}%
+        </label>
+        <div className="flex items-center gap-3">
+          <button onClick={() => update((d) => ({ zoom: Math.max(50, d.zoom - 10) }))} className="bg-gray-800 hover:bg-gray-700 rounded-lg w-12 h-12 text-xl" aria-label="Smaller">
+            −
+          </button>
+          <input
+            id="zoom"
+            type="range"
+            min={50}
+            max={200}
+            step={10}
+            value={draft.zoom}
+            onChange={(e) => { const zoom = Number(e.target.value); update(() => ({ zoom })); }}
+            className="flex-1 accent-blue-500"
+          />
+          <button onClick={() => update((d) => ({ zoom: Math.min(200, d.zoom + 10) }))} className="bg-gray-800 hover:bg-gray-700 rounded-lg w-12 h-12 text-xl" aria-label="Bigger">
+            +
+          </button>
+        </div>
+        {draft.zoom !== 100 && (
+          <button onClick={() => update(() => ({ zoom: 100 }))} className="text-sm text-blue-400 mt-2">
+            Reset to 100%
+          </button>
+        )}
+      </section>
+
+      <section className="mt-12 border-t border-gray-800 pt-6 text-sm text-gray-400">
+        <p className="mb-3">To change a different clock, or if this browser shouldn&apos;t control this one any more:</p>
+        <button onClick={onUnlink} className="bg-gray-800 hover:bg-gray-700 text-gray-200 rounded-lg px-4 py-2">
+          Unlink this browser
+        </button>
+      </section>
+
+      {/* Save bar */}
+      <div className="fixed bottom-0 inset-x-0 bg-gray-950/95 border-t border-gray-800 backdrop-blur">
+        <div className="max-w-xl mx-auto px-4 py-3 flex items-center gap-3">
+          <p
+            className={`flex-1 text-sm ${status?.kind === "err" ? "text-red-400" : status?.kind === "ok" ? "text-green-400" : "text-gray-400"}`}
+            role="status"
+          >
+            {status?.text ?? (dirty ? "Changes not saved yet" : "The clock is up to date")}
+          </p>
+          <button
+            onClick={save}
+            disabled={!dirty || status?.kind === "busy"}
+            className="bg-green-600 enabled:hover:bg-green-700 disabled:opacity-40 rounded-lg px-6 py-3 font-semibold"
+          >
+            Save to clock
+          </button>
+        </div>
       </div>
     </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Find stations by name and/or line
+
+function StationPicker({ selected, onToggle }: { selected: string[]; onToggle: (id: string) => void }) {
+  const [query, setQuery] = useState("");
+  const [line, setLine] = useState<string | null>(null);
+
+  const results = useMemo(() => {
+    const q = words(query);
+    if (q.length === 0 && !line) return [];
+    return STATIONS.filter(
+      (s, i) => (!line || s.lines.includes(line)) && q.every((w) => SEARCH_INDEX[i].split(" ").some((x) => x.startsWith(w)))
+    );
+  }, [query, line]);
+
+  return (
+    <section>
+      <h2 className="text-lg font-semibold mb-3">Add a station</h2>
+      <input
+        type="search"
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+        placeholder="Search, e.g. Bedford Av or 42 St"
+        className="w-full bg-black border-2 border-gray-700 focus:border-blue-500 outline-none rounded-lg px-4 py-3 text-lg"
+      />
+      <div className="flex flex-wrap gap-1.5 mt-3" role="group" aria-label="Filter by line">
+        {LINES.map((l) => (
+          <button
+            key={l}
+            onClick={() => setLine(line === l ? null : l)}
+            aria-pressed={line === l}
+            className={`rounded-full p-0.5 ${line === l ? "ring-2 ring-white" : line ? "opacity-40" : ""}`}
+          >
+            <Bullet line={l} size="2rem" />
+          </button>
+        ))}
+      </div>
+
+      <div className="mt-4 space-y-2">
+        {query === "" && !line && <p className="text-gray-500 text-sm">Type a station name or tap a line.</p>}
+        {(query !== "" || line) && results.length === 0 && <p className="text-gray-400">No stations found.</p>}
+        {results.slice(0, MAX_RESULTS).map((s) => (
+          <div key={s.id} className="bg-gray-800 rounded-lg p-3">
+            <div className="flex items-center gap-2 flex-wrap mb-2">
+              <span className="font-semibold">{s.name}</span>
+              <span className="flex gap-1">
+                {s.lines.map((l) => <Bullet key={l} line={l} size="1.25rem" />)}
+              </span>
+              <span className="text-xs text-gray-400 ml-auto">{s.borough}</span>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              {(["N", "S"] as const).map((d) => {
+                const label = directionLabel(s, d);
+                if (!label) {
+                  return (
+                    <div key={d} className="rounded-lg py-3 text-center text-sm text-gray-500 bg-gray-900/50">
+                      Last stop
+                    </div>
+                  );
+                }
+                const on = selected.includes(s.id + d);
+                return (
+                  <button
+                    key={d}
+                    onClick={() => onToggle(s.id + d)}
+                    aria-pressed={on}
+                    className={`rounded-lg py-3 px-2 font-semibold ${on ? "bg-green-600 hover:bg-green-700" : "bg-gray-700 hover:bg-gray-600"}`}
+                  >
+                    {on ? "✓ " : ""}
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+        {results.length > MAX_RESULTS && (
+          <p className="text-gray-400 text-sm">
+            Showing {MAX_RESULTS} of {results.length}. Keep typing to narrow it down.
+          </p>
+        )}
+      </div>
+    </section>
   );
 }
