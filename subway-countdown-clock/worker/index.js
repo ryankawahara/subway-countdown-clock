@@ -5,12 +5,13 @@
 // Ported from server.js. To stay within the free plan's 10 ms CPU per request:
 //  - feeds are decoded with a minimal hand-written decoder (fast-decode.js)
 //    instead of protobufjs, about 5-10x less CPU;
-//  - decoded feeds are kept in memory for a short time and shared by every
-//    request this Worker instance handles.
+//  - raw feed bytes are kept in memory for a short time and shared by every
+//    request this Worker instance handles; each request decodes only the
+//    stops it asked for, which is cheap.
 
 import { decodeTripUpdates, decodeAlerts } from "./fast-decode.js";
 import tripsData from "../pages/api/trips-data.json";
-import stationData from "../pages/api/station-data.json";
+import stopNames from "./stop-names.json"; // slim copy of station-data.json (npm run worker:data)
 import directionsData from "../pages/api/directions-data.json";
 import destinationCodes from "../pages/api/destination-codes.json";
 
@@ -55,17 +56,28 @@ async function fetchBytes(path) {
   return buf.byteLength > 0 ? new Uint8Array(buf) : null;
 }
 
-// Decoded trip updates for one feed (all stops), or null if it couldn't load.
-function getTripFeed(name) {
+// Raw bytes for one trip feed, or null if it couldn't load.
+function getTripFeedBytes(name) {
   return cached(`trips:${name}`, TRIP_FEED_TTL_MS, async () => {
     try {
-      const bytes = await fetchBytes(TRIP_FEEDS[name]);
-      return bytes ? decodeTripUpdates(bytes) : null;
+      return await fetchBytes(TRIP_FEEDS[name]);
     } catch (err) {
       console.error(`Feed ${name} failed:`, String(err));
       return null;
     }
   });
+}
+
+// Decoded trip updates for one feed, keeping only `wantedStops` (null = all).
+async function getTripFeed(name, wantedStops) {
+  const bytes = await getTripFeedBytes(name);
+  if (!bytes) return null;
+  try {
+    return decodeTripUpdates(bytes, wantedStops);
+  } catch (err) {
+    console.error(`Feed ${name} could not be decoded:`, String(err));
+    return null;
+  }
 }
 
 function getAlerts() {
@@ -126,7 +138,9 @@ async function handleMta(url) {
   const wanted = new Set(stationIds);
 
   try {
-    const feeds = await Promise.all(Object.keys(TRIP_FEEDS).map(getTripFeed));
+    const feeds = await Promise.all(
+      Object.keys(TRIP_FEEDS).map((name) => getTripFeed(name, wanted))
+    );
 
     const currentTime = Math.round(Date.now() / 1000);
     const stations = {};
@@ -162,7 +176,7 @@ async function handleMta(url) {
               else if (lastChar === "N") direction = base.north_direction_label || "Unknown";
             }
             stations[stopId] = {
-              name: stationData[stopId]?.stop_name || stopId,
+              name: stopNames[stopId] || stopId,
               direction,
               trains: [],
             };
@@ -221,7 +235,7 @@ async function handleServiceAlerts(url) {
 
 async function handleFeedTest() {
   const names = Object.keys(TRIP_FEEDS);
-  const feeds = await Promise.all(names.map(getTripFeed));
+  const feeds = await Promise.all(names.map((name) => getTripFeed(name, null)));
   const results = names.map((name, i) => {
     const feed = feeds[i];
     if (!feed) return { feed: name, ok: false };

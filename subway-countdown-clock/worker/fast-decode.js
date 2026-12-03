@@ -97,7 +97,42 @@ class Reader {
   }
 }
 
-function readStopTimeEvent(r, end) {
+// ---------------------------------------------------------------------------
+// Trip updates
+//
+// Most of the cost is per stop update (~5,500 across all feeds), and a request
+// needs only a handful. So stop ids are compared as numbers packed from their
+// bytes (no string is created for stops nobody asked for), and everything else
+// in a stop or trip is located by byte offsets first and only decoded once we
+// know it's wanted.
+
+// Pack up to 6 ASCII bytes into one exact JS number (6 x 8 = 48 bits < 2^53).
+// ASCII never contains a zero byte, so different ids can't collide.
+const MAX_PACKED = 6;
+
+export function packStopId(id) {
+  if (id.length > MAX_PACKED) return -1;
+  let key = 0;
+  for (let i = 0; i < id.length; i++) key = key * 256 + id.charCodeAt(i);
+  return key;
+}
+
+function asciiAt(buf, start, len) {
+  let s = "";
+  for (let i = start; i < start + len; i++) s += String.fromCharCode(buf[i]);
+  return s;
+}
+
+function packBytes(buf, start, len) {
+  if (len > MAX_PACKED) return -1;
+  let key = 0;
+  for (let i = start; i < start + len; i++) key = key * 256 + buf[i];
+  return key;
+}
+
+// Parse a StopTimeEvent at [start, end); returns [delay, time].
+function readStopTimeEvent(buf, start, end) {
+  const r = new Reader(buf, start, end);
   let delay = 0;
   let time = 0;
   while (r.pos < end) {
@@ -107,74 +142,63 @@ function readStopTimeEvent(r, end) {
     else if (field === 2 && (tag & 7) === 0) time = r.uvarint();
     else r.skip(tag & 7);
   }
-  r.pos = end;
-  return { delay, time };
+  return [delay, time];
 }
 
-function readNyctTripDescriptor(r, end) {
-  let trainId = null;
-  while (r.pos < end) {
-    const tag = r.uvarint();
-    if (tag >>> 3 === 1 && (tag & 7) === 2) trainId = r.ascii(r.uvarint());
-    else r.skip(tag & 7);
-  }
-  r.pos = end;
-  return trainId;
-}
+// Reads one StopTimeUpdate at [r.pos, end). Pushes it onto `stops` if wanted.
+function readStopTimeUpdate(r, end, wanted, stops) {
+  const buf = r.buf;
+  let stopStart = -1;
+  let stopLen = 0;
+  let arrStart = -1;
+  let arrEnd = 0;
+  let depStart = -1;
+  let depEnd = 0;
 
-function readTripDescriptor(r, end, trip) {
   while (r.pos < end) {
     const tag = r.uvarint();
-    const field = tag >>> 3;
-    const wire = tag & 7;
-    if (field === 1 && wire === 2) trip.tripId = r.ascii(r.uvarint());
-    else if (field === 5 && wire === 2) trip.routeId = r.ascii(r.uvarint());
-    else if (field === 1001 && wire === 2) {
-      const len = r.uvarint();
-      trip.trainId = readNyctTripDescriptor(r, r.pos + len);
-    } else r.skip(wire);
-  }
-  r.pos = end;
-}
-
-// Returns a stop update, or null if the stop isn't wanted.
-function readStopTimeUpdate(r, end, wantedStops) {
-  let stopId = null;
-  let arrival = null;
-  let departure = null;
-  while (r.pos < end) {
-    const tag = r.uvarint();
-    const field = tag >>> 3;
     const wire = tag & 7;
     if (wire !== 2) {
       r.skip(wire);
       continue;
     }
+    const field = tag >>> 3;
     const len = r.uvarint();
-    const fieldEnd = r.pos + len;
     if (field === 4) {
-      stopId = r.ascii(len);
-      // stop_id usually comes after arrival/departure, but bail early if it doesn't.
-      if (wantedStops && !wantedStops.has(stopId)) {
-        r.pos = end;
-        return null;
-      }
-    } else if (field === 2) arrival = readStopTimeEvent(r, fieldEnd);
-    else if (field === 3) departure = readStopTimeEvent(r, fieldEnd);
-    else r.pos = fieldEnd;
+      stopStart = r.pos;
+      stopLen = len;
+    } else if (field === 2) {
+      arrStart = r.pos;
+      arrEnd = r.pos + len;
+    } else if (field === 3) {
+      depStart = r.pos;
+      depEnd = r.pos + len;
+    }
+    r.pos += len;
   }
   r.pos = end;
-  if (stopId === null || (wantedStops && !wantedStops.has(stopId))) return null;
-  return {
-    stopId,
-    departureTime: departure?.time || 0,
-    departureDelay: departure?.delay || 0,
-    arrivalDelay: arrival?.delay || 0,
-  };
+
+  if (stopStart < 0) return;
+  if (wanted !== null) {
+    const key = packBytes(buf, stopStart, stopLen);
+    if (key < 0 || !wanted.has(key)) return;
+  }
+
+  const [arrivalDelay] = arrStart >= 0 ? readStopTimeEvent(buf, arrStart, arrEnd) : [0];
+  const [departureDelay, departureTime] =
+    depStart >= 0 ? readStopTimeEvent(buf, depStart, depEnd) : [0, 0];
+
+  stops.push({
+    stopId: asciiAt(buf, stopStart, stopLen),
+    departureTime,
+    departureDelay,
+    arrivalDelay,
+  });
 }
 
-function readTripUpdate(r, end, wantedStops) {
-  const trip = { tripId: null, routeId: null, trainId: null, stops: [] };
+// Reads TripDescriptor strings. Called only for trips with a wanted stop.
+function readTripDescriptor(buf, start, end, trip) {
+  const r = new Reader(buf, start, end);
   while (r.pos < end) {
     const tag = r.uvarint();
     const field = tag >>> 3;
@@ -184,37 +208,82 @@ function readTripUpdate(r, end, wantedStops) {
       continue;
     }
     const len = r.uvarint();
-    const fieldEnd = r.pos + len;
-    if (field === 1) readTripDescriptor(r, fieldEnd, trip);
-    else if (field === 2) {
-      const stop = readStopTimeUpdate(r, fieldEnd, wantedStops);
-      if (stop) trip.stops.push(stop);
-    } else r.pos = fieldEnd;
+    if (field === 1) trip.tripId = r.ascii(len);
+    else if (field === 5) trip.routeId = r.ascii(len);
+    else if (field === 1001) {
+      // NyctTripDescriptor: train_id = 1
+      const nEnd = r.pos + len;
+      while (r.pos < nEnd) {
+        const t = r.uvarint();
+        if (t >>> 3 === 1 && (t & 7) === 2) trip.trainId = r.ascii(r.uvarint());
+        else r.skip(t & 7);
+      }
+      r.pos = nEnd;
+    } else r.pos += len;
+  }
+}
+
+// Reads one TripUpdate at [r.pos, end); returns the trip, or null if it has
+// no wanted stops.
+function readTripUpdate(r, end, wanted) {
+  let descStart = -1;
+  let descEnd = 0;
+  const stops = [];
+
+  while (r.pos < end) {
+    const tag = r.uvarint();
+    const wire = tag & 7;
+    if (wire !== 2) {
+      r.skip(wire);
+      continue;
+    }
+    const field = tag >>> 3;
+    const len = r.uvarint();
+    if (field === 1) {
+      descStart = r.pos;
+      descEnd = r.pos + len;
+      r.pos += len;
+    } else if (field === 2) {
+      readStopTimeUpdate(r, r.pos + len, wanted, stops);
+    } else r.pos += len;
   }
   r.pos = end;
+
+  if (stops.length === 0) return null;
+  const trip = { tripId: null, routeId: null, trainId: null, stops };
+  if (descStart >= 0) readTripDescriptor(r.buf, descStart, descEnd, trip);
   return trip;
 }
 
 /**
- * Decode one GTFS-realtime feed.
+ * Decode one GTFS-realtime trip feed.
  * @param {Uint8Array} bytes  raw feed
  * @param {Set<string>|null} wantedStops  keep only these stop ids (null = keep all)
  * @returns {{ timestamp: number, trips: Array<{tripId, routeId, trainId, stops}> }}
- *          Trips with no wanted stops are left out.
+ *          Trips with no wanted stops (or no stops at all) are left out.
  */
 export function decodeTripUpdates(bytes, wantedStops = null) {
+  let wanted = null;
+  if (wantedStops) {
+    wanted = new Set();
+    for (const id of wantedStops) {
+      const key = packStopId(id);
+      if (key >= 0) wanted.add(key);
+    }
+  }
+
   const r = new Reader(bytes);
   let timestamp = 0;
   const trips = [];
 
   while (r.pos < r.end) {
     const tag = r.uvarint();
-    const field = tag >>> 3;
     const wire = tag & 7;
     if (wire !== 2) {
       r.skip(wire);
       continue;
     }
+    const field = tag >>> 3;
     const len = r.uvarint();
     const end = r.pos + len;
 
@@ -232,8 +301,8 @@ export function decodeTripUpdates(bytes, wantedStops = null) {
         const w = t & 7;
         if (t >>> 3 === 3 && w === 2) {
           const tlen = r.uvarint();
-          const trip = readTripUpdate(r, r.pos + tlen, wantedStops);
-          if (trip.stops.length > 0) trips.push(trip);
+          const trip = readTripUpdate(r, r.pos + tlen, wanted);
+          if (trip) trips.push(trip);
         } else r.skip(w);
       }
     }
