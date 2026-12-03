@@ -10,6 +10,16 @@
     // Send API requests to the Worker; everything else is a static file.
     "run_worker_first": ["/api/*"]
   },
+  // Device configs and pairing codes. Schema lives in migrations/;
+  // apply with `npm run cf:migrate` (live) or `npm run cf:migrate:local`.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "subway-clock",
+      "database_id": "1ecf4eaf-5a1f-474d-b520-2ae38647ebc1",
+      "migrations_dir": "migrations"
+    }
+  ],
   "observability": {
     "enabled": true
   }

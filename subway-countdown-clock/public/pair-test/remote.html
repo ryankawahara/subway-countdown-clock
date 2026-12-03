@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Pairing test: remote</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { margin: 0; font-family: system-ui, sans-serif; background: #111; color: #eee; }
+    main { max-width: 520px; margin: 0 auto; padding: 24px; }
+    h1 { font-size: 14px; font-weight: 600; color: #888; text-transform: uppercase; letter-spacing: .08em; margin: 0 0 24px; }
+    label { display: block; font-size: 13px; color: #aaa; margin: 16px 0 6px; }
+    input { width: 100%; box-sizing: border-box; background: #000; color: #eee; border: 1px solid #444; border-radius: 8px; padding: 10px 12px; font-size: 16px; }
+    #codeInput { font: 700 32px ui-monospace, monospace; letter-spacing: .3em; text-transform: uppercase; text-align: center; }
+    button { background: #2a62d6; color: #fff; border: 0; border-radius: 8px; padding: 10px 16px; font-size: 15px; cursor: pointer; margin-top: 16px; }
+    button.secondary { background: #222; border: 1px solid #444; }
+    .presets button { margin: 6px 6px 0 0; padding: 6px 10px; font-size: 13px; }
+    .muted { color: #888; }
+    .small { font-size: 13px; }
+    .status { min-height: 20px; margin-top: 12px; font-size: 14px; }
+    .ok { color: #6d6; } .err { color: #f77; }
+    .card { border: 1px solid #333; border-radius: 12px; padding: 14px; margin-top: 20px; }
+    pre { margin: 6px 0 0; white-space: pre-wrap; word-break: break-word; font-size: 13px; color: #ccc; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Pairing test · remote</h1>
+
+  <!-- Step 1: enter the code shown on the clock -->
+  <section id="enter" class="hidden">
+    <p>Enter the code shown on the clock.</p>
+    <input id="codeInput" maxlength="4" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="7K3P" />
+    <button id="linkBtn">Link to clock</button>
+    <div class="status" id="enterStatus"></div>
+  </section>
+
+  <!-- Step 2: change the linked clock's settings -->
+  <section id="edit" class="hidden">
+    <p class="ok">✓ Linked to a clock</p>
+
+    <label for="message">Message to show</label>
+    <input id="message" placeholder="Hello from my phone" />
+
+    <label for="stations">Station stop ids (comma separated)</label>
+    <input id="stations" placeholder="127N,127S" />
+    <div class="presets small">
+      <span class="muted">Presets:</span>
+      <button class="secondary" data-stations="127N,127S">Times Sq (1/2/3)</button>
+      <button class="secondary" data-stations="R16N,R16S">Times Sq (N/Q/R/W)</button>
+      <button class="secondary" data-stations="L08N,L08S">Bedford Av (L)</button>
+      <button class="secondary" data-stations="A27N,A27S">42 St-Port Auth (A/C/E)</button>
+      <button class="secondary" data-stations="D20N,D20S">W 4 St (B/D/F/M)</button>
+    </div>
+
+    <button id="saveBtn">Send to clock</button>
+    <div class="status" id="saveStatus"></div>
+
+    <div class="card">
+      <div class="muted small">What the clock has right now (read back from the server):</div>
+      <pre id="current">…</pre>
+      <button class="secondary" id="refreshBtn">Refresh</button>
+    </div>
+
+    <button class="secondary" id="unlinkBtn">Unlink this browser</button>
+  </section>
+</main>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const KEY = "pairTestEditKey";
+
+  async function post(path, body) {
+    const res = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+    return data;
+  }
+
+  function show(section) {
+    $("enter").classList.toggle("hidden", section !== "enter");
+    $("edit").classList.toggle("hidden", section !== "edit");
+  }
+
+  function showCurrent(data) {
+    const c = data.config;
+    $("current").textContent = c
+      ? `${JSON.stringify(c, null, 2)}\n\nlast changed ${new Date(data.updatedAt).toLocaleTimeString()}`
+      : "(nothing yet: send something)";
+  }
+
+  function fillForm(config) {
+    $("message").value = config?.message || "";
+    $("stations").value = (config?.stations || []).join(",");
+  }
+
+  // --- step 1: claim a code ---
+  async function link() {
+    const code = $("codeInput").value.trim().toUpperCase();
+    $("enterStatus").className = "status";
+    $("enterStatus").textContent = "Linking…";
+    try {
+      const data = await post(`/api/pair/${encodeURIComponent(code)}`);
+      localStorage.setItem(KEY, data.editKey);
+      history.replaceState(null, "", location.pathname); // drop ?code= so a reload doesn't retry it
+      fillForm(data.config);
+      showCurrent(data);
+      show("edit");
+    } catch (err) {
+      $("enterStatus").className = "status err";
+      $("enterStatus").textContent = err.message;
+    }
+  }
+
+  // --- step 2: read / save the clock's config ---
+  async function refresh() {
+    try {
+      showCurrent(await post("/api/edit", { editKey: localStorage.getItem(KEY) }));
+    } catch (err) {
+      $("current").textContent = err.message;
+    }
+  }
+
+  async function save() {
+    const config = {
+      message: $("message").value.trim(),
+      stations: $("stations").value.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean),
+    };
+    $("saveStatus").className = "status";
+    $("saveStatus").textContent = "Sending…";
+    try {
+      const data = await post("/api/edit", { editKey: localStorage.getItem(KEY), config });
+      showCurrent(data);
+      $("saveStatus").className = "status ok";
+      $("saveStatus").textContent = "Sent ✓ The clock picks it up within a few seconds.";
+    } catch (err) {
+      $("saveStatus").className = "status err";
+      $("saveStatus").textContent = err.message;
+    }
+  }
+
+  $("linkBtn").onclick = link;
+  $("codeInput").addEventListener("keydown", (e) => { if (e.key === "Enter") link(); });
+  $("saveBtn").onclick = save;
+  $("refreshBtn").onclick = refresh;
+  $("unlinkBtn").onclick = () => { localStorage.removeItem(KEY); fillForm(null); show("enter"); };
+  document.querySelectorAll("[data-stations]").forEach((b) => {
+    b.onclick = () => { $("stations").value = b.dataset.stations; };
+  });
+
+  // --- start: already linked? otherwise ask for a code (prefilled from ?code=) ---
+  const codeParam = new URLSearchParams(location.search).get("code");
+  if (codeParam) {
+    $("codeInput").value = codeParam;
+    show("enter");
+    link();
+  } else if (localStorage.getItem(KEY)) {
+    show("edit");
+    post("/api/edit", { editKey: localStorage.getItem(KEY) })
+      .then((data) => { fillForm(data.config); showCurrent(data); })
+      .catch(() => { localStorage.removeItem(KEY); show("enter"); });
+  } else {
+    show("enter");
+  }
+</script>
+</body>
+</html>

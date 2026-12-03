@@ -11,6 +11,7 @@
 //    trips that contain them.
 
 import { decodeTripUpdates, decodeAlerts, indexTripFeed, tripsForStops } from "./fast-decode.js";
+import { handlePairing } from "./pairing.js";
 // Lookup data from pages/api/*.json, regenerated with `npm run worker:data`.
 import { stopNames, directionsData, tripsData, destinationCodes } from "./data.generated.js";
 
@@ -275,8 +276,17 @@ async function handleFeedTest() {
 // ---------------------------------------------------------------------------
 
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     const url = new URL(request.url);
+
+    if (url.pathname.startsWith("/api/device/") || url.pathname.startsWith("/api/pair/") || url.pathname === "/api/edit") {
+      try {
+        return (await handlePairing(request, env, url)) ?? json({ error: "Not found" }, 404);
+      } catch (err) {
+        console.error("Pairing error:", String(err));
+        return json({ error: "Something went wrong" }, 500);
+      }
+    }
 
     switch (url.pathname) {
       case "/api/mta":

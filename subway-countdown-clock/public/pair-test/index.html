@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Pairing test: clock</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { margin: 0; font-family: system-ui, sans-serif; background: #000; color: #eee; }
+    main { max-width: 640px; margin: 0 auto; padding: 24px; }
+    h1 { font-size: 14px; font-weight: 600; color: #888; text-transform: uppercase; letter-spacing: .08em; margin: 0 0 24px; }
+    .code { font: 700 clamp(64px, 18vw, 140px)/1 ui-monospace, monospace; letter-spacing: .12em; margin: 8px 0 16px; }
+    .muted { color: #888; }
+    .small { font-size: 13px; }
+    a { color: #6cf; }
+    .card { border: 1px solid #333; border-radius: 12px; padding: 16px; margin: 16px 0; }
+    .message { font-size: 22px; margin: 0 0 8px; }
+    .station { margin: 14px 0; }
+    .station h2 { font-size: 16px; margin: 0 0 6px; }
+    .train { display: flex; align-items: center; gap: 10px; padding: 3px 0; }
+    .bullet { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; font-weight: 700; font-size: 14px; color: #fff; flex: none; }
+    .dest { flex: 1; }
+    button { background: #222; color: #eee; border: 1px solid #444; border-radius: 8px; padding: 8px 14px; font-size: 14px; cursor: pointer; }
+    .hidden { display: none; }
+    code { background: #111; padding: 1px 5px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Pairing test · clock</h1>
+
+  <!-- Shown while waiting to be paired (or when linking another browser) -->
+  <section id="pairing" class="hidden">
+    <p class="muted">On your phone or laptop, open</p>
+    <p><a id="remoteLink" target="_blank" rel="noopener"></a></p>
+    <p class="muted">and enter</p>
+    <div class="code" id="code">····</div>
+    <p class="muted small" id="expires"></p>
+    <button id="cancelPair" class="hidden">Cancel</button>
+  </section>
+
+  <!-- A phone entered the code; waiting for it to send settings -->
+  <section id="waiting" class="hidden">
+    <p class="message">Linked! Waiting for settings from your phone…</p>
+    <button id="newCode">Show a new code instead</button>
+  </section>
+
+  <!-- Shown once a config has arrived -->
+  <section id="configured" class="hidden">
+    <div class="card">
+      <p class="message" id="message"></p>
+      <div id="stations"></div>
+      <p class="muted small" id="updated"></p>
+    </div>
+    <button id="pairAnother">Link another phone</button>
+  </section>
+
+  <p class="muted small">This tab is acting as a clock. Device id: <code id="deviceId"></code><br />
+    Keep the same URL to keep the same clock. Open it in another browser to simulate a second clock.</p>
+</main>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+
+  // --- device id: from ?device=, else this browser's saved one, else a new one ---
+  function newDeviceId() {
+    const bytes = crypto.getRandomValues(new Uint8Array(18));
+    return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_");
+  }
+  const params = new URLSearchParams(location.search);
+  const deviceId = params.get("device") || localStorage.getItem("pairTestDeviceId") || newDeviceId();
+  localStorage.setItem("pairTestDeviceId", deviceId);
+  if (params.get("device") !== deviceId) {
+    params.set("device", deviceId);
+    history.replaceState(null, "", `${location.pathname}?${params}`);
+  }
+  $("deviceId").textContent = deviceId;
+
+  const api = (path, opts) => fetch(path, opts).then((r) => r.json());
+
+  let config = null;
+  let updatedAt = null;
+  let pairing = null; // { code, expiresAt } while a code is shown
+
+  // --- pairing ---
+  async function startPairing() {
+    pairing = await api(`/api/device/${encodeURIComponent(deviceId)}/pair`, { method: "POST" });
+    if (!pairing.code) { pairing = null; return; }
+    const remote = `${location.origin}/pair-test/remote?code=${pairing.code}`;
+    $("remoteLink").href = remote;
+    $("remoteLink").textContent = remote.replace(/^https?:\/\//, "");
+    $("code").textContent = pairing.code;
+    render();
+  }
+
+  function stopPairing() {
+    pairing = null;
+    render();
+  }
+
+  // --- config polling: fast while pairing, slower once settled ---
+  let linkedWaiting = false; // a phone entered the code but hasn't sent settings yet
+
+  async function poll() {
+    try {
+      const data = await api(`/api/device/${encodeURIComponent(deviceId)}/config`);
+      if (data.updatedAt !== updatedAt || JSON.stringify(data.config) !== JSON.stringify(config)) {
+        config = data.config;
+        updatedAt = data.updatedAt;
+        if (config) linkedWaiting = false;
+        loadTrains();
+      }
+      if (pairing && !data.codeActive) {
+        // Our code is gone: either a phone claimed it, or it expired.
+        // (30 s of slack so a slightly-off clock doesn't mistake one for the other.)
+        if (pairing.expiresAt - Date.now() < 30000) await startPairing();
+        else { pairing = null; linkedWaiting = !config; }
+      }
+      if (!config && !pairing && !linkedWaiting) await startPairing();
+    } catch (err) {
+      console.error(err);
+    }
+    render();
+    setTimeout(poll, pairing || linkedWaiting ? 3000 : 10000);
+  }
+
+  // --- live trains for the configured stations (uses the real /api/mta) ---
+  let trains = {};
+  async function loadTrains() {
+    const ids = config?.stations || [];
+    if (ids.length === 0) { trains = {}; render(); return; }
+    try {
+      const data = await api(`/api/mta?stations=${ids.map(encodeURIComponent).join(",")}`);
+      trains = data.stations || {};
+    } catch { trains = {}; }
+    render();
+  }
+  setInterval(loadTrains, 30000);
+
+  const LINE_COLORS = { A:"#0062CF",C:"#0062CF",E:"#0062CF",B:"#EB6800",D:"#EB6800",F:"#EB6800",M:"#EB6800",G:"#799534",J:"#8E5C33",Z:"#8E5C33",L:"#7C858C",N:"#F6BC26",Q:"#F6BC26",R:"#F6BC26",W:"#F6BC26","1":"#D82233","2":"#D82233","3":"#D82233","4":"#009952","5":"#009952","6":"#009952","7":"#9A38A1",S:"#7C858C",SI:"#08179C",H:"#7C858C",FS:"#7C858C",GS:"#7C858C" };
+  const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+
+  function render() {
+    $("pairing").classList.toggle("hidden", !pairing);
+    $("waiting").classList.toggle("hidden", !(linkedWaiting && !pairing && !config));
+    $("cancelPair").classList.toggle("hidden", !(pairing && config));
+    $("configured").classList.toggle("hidden", !config || !!pairing);
+    if (pairing) {
+      const mins = Math.max(0, Math.ceil((pairing.expiresAt - Date.now()) / 60000));
+      $("expires").textContent = `Code expires in about ${mins} min`;
+    }
+    if (!config) return;
+    $("message").textContent = config.message || "";
+    $("message").classList.toggle("hidden", !config.message);
+    $("stations").innerHTML = (config.stations || []).map((id) => {
+      const s = trains[id];
+      const rows = (s?.trains || []).slice(0, 3).map((t) => `
+        <div class="train">
+          <span class="bullet" style="background:${LINE_COLORS[t.trainId] || "#555"}">${esc(t.trainId)}</span>
+          <span class="dest">${esc(t.destination || "")}</span>
+          <span>${t.rawEta < 60 ? "now" : Math.floor(t.rawEta / 60) + " min"}</span>
+        </div>`).join("");
+      return `<div class="station"><h2>${esc(s?.name || id)} <span class="muted small">${esc(s?.direction || "")} · ${esc(id)}</span></h2>${rows || '<p class="muted small">No upcoming trains</p>'}</div>`;
+    }).join("");
+    $("updated").textContent = updatedAt ? `Config updated ${new Date(updatedAt).toLocaleTimeString()}` : "";
+  }
+
+  $("pairAnother").onclick = startPairing;
+  $("newCode").onclick = () => { linkedWaiting = false; startPairing(); };
+  $("cancelPair").onclick = stopPairing;
+  poll();
+</script>
+</body>
+</html>

@@ -11,7 +11,9 @@
     "cf:dev": "npm run build && npx -y -p node@22 -- wrangler dev",
     "cf:deploy": "npm run build && npx -y -p node@22 -- wrangler deploy",
     "cf:tail": "npx -y -p node@22 -- wrangler tail",
-    "worker:data": "node worker/make-data.mjs"
+    "worker:data": "node worker/make-data.mjs",
+    "cf:migrate": "npx -y -p node@22 -- wrangler d1 migrations apply subway-clock --remote",
+    "cf:migrate:local": "npx -y -p node@22 -- wrangler d1 migrations apply subway-clock --local"
   },
   "dependencies": {
     "express": "^4.22.3",
