@@ -5,11 +5,12 @@
 // Ported from server.js. To stay within the free plan's 10 ms CPU per request:
 //  - feeds are decoded with a minimal hand-written decoder (fast-decode.js)
 //    instead of protobufjs, about 5-10x less CPU;
-//  - raw feed bytes are kept in memory for a short time and shared by every
-//    request this Worker instance handles; each request decodes only the
-//    stops it asked for, which is cheap.
+//  - each feed is indexed once per download and kept in memory for a short
+//    time, shared by every request this Worker instance handles; a request
+//    then finds its stops with a native string search and decodes only the
+//    trips that contain them.
 
-import { decodeTripUpdates, decodeAlerts } from "./fast-decode.js";
+import { decodeTripUpdates, decodeAlerts, indexTripFeed, tripsForStops } from "./fast-decode.js";
 import tripsData from "../pages/api/trips-data.json";
 import stopNames from "./stop-names.json"; // slim copy of station-data.json (npm run worker:data)
 import directionsData from "../pages/api/directions-data.json";
@@ -56,11 +57,12 @@ async function fetchBytes(path) {
   return buf.byteLength > 0 ? new Uint8Array(buf) : null;
 }
 
-// Raw bytes for one trip feed, or null if it couldn't load.
-function getTripFeedBytes(name) {
+// Indexed trip feed (see indexTripFeed), or null if it couldn't load.
+function getTripFeedIndex(name) {
   return cached(`trips:${name}`, TRIP_FEED_TTL_MS, async () => {
     try {
-      return await fetchBytes(TRIP_FEEDS[name]);
+      const bytes = await fetchBytes(TRIP_FEEDS[name]);
+      return bytes ? indexTripFeed(bytes) : null;
     } catch (err) {
       console.error(`Feed ${name} failed:`, String(err));
       return null;
@@ -68,12 +70,12 @@ function getTripFeedBytes(name) {
   });
 }
 
-// Decoded trip updates for one feed, keeping only `wantedStops` (null = all).
+// Trip updates for one feed, keeping only `wantedStops` (null = every stop).
 async function getTripFeed(name, wantedStops) {
-  const bytes = await getTripFeedBytes(name);
-  if (!bytes) return null;
+  const index = await getTripFeedIndex(name);
+  if (!index) return null;
   try {
-    return decodeTripUpdates(bytes, wantedStops);
+    return wantedStops ? tripsForStops(index, wantedStops) : decodeTripUpdates(index.bytes);
   } catch (err) {
     console.error(`Feed ${name} could not be decoded:`, String(err));
     return null;

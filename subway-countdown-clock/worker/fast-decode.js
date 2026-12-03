@@ -255,6 +255,126 @@ function readTripUpdate(r, end, wanted) {
   return trip;
 }
 
+// ---------------------------------------------------------------------------
+// Indexed lookup
+//
+// On Cloudflare, a lightly used Worker's JavaScript rarely gets fully optimized,
+// so even a lean byte-by-byte scan of all ~230 KB of trip feeds costs several ms
+// of CPU per request. Instead, once per feed download we:
+//   1. note where each trip update starts and ends (cheap: stop updates are
+//      skipped by length), and
+//   2. turn the bytes into a one-char-per-byte string with the native TextDecoder,
+// so a request can find its stops with the native String#indexOf and fully
+// decode only the few trips that contain them.
+//
+// A stop_id field is always encoded as 0x22 (field 4, length-delimited), one
+// length byte, then the ASCII id, so searching for that pattern never misses a
+// real stop. A chance match elsewhere in the bytes is harmless: the trip it
+// falls in is decoded normally and the stop id checked again.
+
+const latin1 = (() => {
+  try {
+    return new TextDecoder("latin1"); // WHATWG maps this to windows-1252: still 1 char per byte
+  } catch {
+    return null;
+  }
+})();
+
+function bytesToByteString(bytes) {
+  if (latin1) return latin1.decode(bytes);
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 8192) {
+    s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+  }
+  return s;
+}
+
+/**
+ * Build a reusable index for one trip feed. Cache the result with the feed.
+ * @param {Uint8Array} bytes  raw feed
+ */
+export function indexTripFeed(bytes) {
+  const r = new Reader(bytes);
+  let timestamp = 0;
+  const ranges = []; // [start0, end0, start1, end1, ...] of TripUpdate payloads, in feed order
+
+  while (r.pos < r.end) {
+    const tag = r.uvarint();
+    const wire = tag & 7;
+    if (wire !== 2) {
+      r.skip(wire);
+      continue;
+    }
+    const field = tag >>> 3;
+    const len = r.uvarint();
+    const end = r.pos + len;
+    if (field === 1) {
+      while (r.pos < end) {
+        const t = r.uvarint();
+        if (t >>> 3 === 3 && (t & 7) === 0) timestamp = r.uvarint();
+        else r.skip(t & 7);
+      }
+    } else if (field === 2) {
+      while (r.pos < end) {
+        const t = r.uvarint();
+        const w = t & 7;
+        if (t >>> 3 === 3 && w === 2) {
+          const tlen = r.uvarint();
+          ranges.push(r.pos, r.pos + tlen);
+          r.pos += tlen;
+        } else r.skip(w);
+      }
+    }
+    r.pos = end;
+  }
+
+  return { bytes, text: bytesToByteString(bytes), timestamp, ranges };
+}
+
+// Index of the trip range containing byte `pos`, or -1.
+function findTrip(ranges, pos) {
+  let lo = 0;
+  let hi = ranges.length / 2 - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (pos < ranges[mid * 2]) hi = mid - 1;
+    else if (pos >= ranges[mid * 2 + 1]) lo = mid + 1;
+    else return mid;
+  }
+  return -1;
+}
+
+/**
+ * Trips in an indexed feed that stop at any of `wantedStops`.
+ * Same result as decodeTripUpdates(bytes, wantedStops).
+ * @param {ReturnType<typeof indexTripFeed>} index
+ * @param {Set<string>} wantedStops
+ */
+export function tripsForStops(index, wantedStops) {
+  const { bytes, text, ranges } = index;
+  const wanted = new Set();
+  const hits = new Set();
+
+  for (const id of wantedStops) {
+    const key = packStopId(id);
+    if (key < 0) continue;
+    wanted.add(key);
+    const pattern = "\x22" + String.fromCharCode(id.length) + id;
+    for (let p = text.indexOf(pattern); p !== -1; p = text.indexOf(pattern, p + 1)) {
+      const trip = findTrip(ranges, p);
+      if (trip !== -1) hits.add(trip);
+    }
+  }
+
+  const trips = [];
+  for (const i of [...hits].sort((a, b) => a - b)) {
+    const r = new Reader(bytes, ranges[i * 2], ranges[i * 2 + 1]);
+    const trip = readTripUpdate(r, ranges[i * 2 + 1], wanted);
+    if (trip) trips.push(trip);
+  }
+  return { timestamp: index.timestamp, trips };
+}
+
 /**
  * Decode one GTFS-realtime trip feed.
  * @param {Uint8Array} bytes  raw feed
