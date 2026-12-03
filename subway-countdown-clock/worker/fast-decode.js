@@ -146,6 +146,7 @@ function readStopTimeEvent(buf, start, end) {
 }
 
 // Reads one StopTimeUpdate at [r.pos, end). Pushes it onto `stops` if wanted.
+// Returns where its stop id is (start * 256 + length), or -1 if it has none.
 function readStopTimeUpdate(r, end, wanted, stops) {
   const buf = r.buf;
   let stopStart = -1;
@@ -178,10 +179,11 @@ function readStopTimeUpdate(r, end, wanted, stops) {
   }
   r.pos = end;
 
-  if (stopStart < 0) return;
+  if (stopStart < 0) return -1;
+  const where = stopStart * 256 + (stopLen & 255);
   if (wanted !== null) {
     const key = packBytes(buf, stopStart, stopLen);
-    if (key < 0 || !wanted.has(key)) return;
+    if (key < 0 || !wanted.has(key)) return where;
   }
 
   const [arrivalDelay] = arrStart >= 0 ? readStopTimeEvent(buf, arrStart, arrEnd) : [0];
@@ -194,6 +196,7 @@ function readStopTimeUpdate(r, end, wanted, stops) {
     departureDelay,
     arrivalDelay,
   });
+  return where;
 }
 
 // Reads TripDescriptor strings. Called only for trips with a wanted stop.
@@ -228,6 +231,7 @@ function readTripDescriptor(buf, start, end, trip) {
 function readTripUpdate(r, end, wanted) {
   let descStart = -1;
   let descEnd = 0;
+  let lastStop = -1; // the trip's final stop (its terminal), wanted or not
   const stops = [];
 
   while (r.pos < end) {
@@ -244,13 +248,16 @@ function readTripUpdate(r, end, wanted) {
       descEnd = r.pos + len;
       r.pos += len;
     } else if (field === 2) {
-      readStopTimeUpdate(r, r.pos + len, wanted, stops);
+      const where = readStopTimeUpdate(r, r.pos + len, wanted, stops);
+      if (where >= 0) lastStop = where;
     } else r.pos += len;
   }
   r.pos = end;
 
   if (stops.length === 0) return null;
-  const trip = { tripId: null, routeId: null, trainId: null, stops };
+  const lastStopId =
+    lastStop >= 0 ? asciiAt(r.buf, Math.floor(lastStop / 256), lastStop % 256) : null;
+  const trip = { tripId: null, routeId: null, trainId: null, lastStopId, stops };
   if (descStart >= 0) readTripDescriptor(r.buf, descStart, descEnd, trip);
   return trip;
 }

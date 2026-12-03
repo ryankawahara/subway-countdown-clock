@@ -93,7 +93,8 @@ function getAlerts() {
 
 function getDestinationFromTrainId(trainId) {
   if (!trainId) return null;
-  const match = trainId.match(/\d{4}\+?\s+([A-Z0-9\-\/]+)$/);
+  // e.g. "02 0610  241/FLA" or, on the L, "0L 0709+105/8AV" (no space)
+  const match = trainId.match(/\d{4}\+?\s*([A-Z0-9\-\/]+)$/);
   if (match) {
     const codes = match[1].split("/");
     const destCode = codes.length >= 2 ? codes[1] : codes[0];
@@ -150,6 +151,17 @@ function json(data, status = 200) {
 // ---------------------------------------------------------------------------
 // GET /api/mta?stations=127N,127S,...
 
+function emptyStation(stopId) {
+  const base = directionsData[stopId.slice(0, -1)];
+  const lastChar = stopId.slice(-1);
+  let direction = "Unknown";
+  if (base) {
+    if (lastChar === "S") direction = base.south_direction_label || "Unknown";
+    else if (lastChar === "N") direction = base.north_direction_label || "Unknown";
+  }
+  return { name: stopNames[stopId] || stopId, direction, trains: [] };
+}
+
 async function handleMta(url) {
   const stationIds = url.searchParams.get("stations")?.split(",").filter(Boolean);
   if (!stationIds || stationIds.length === 0) {
@@ -186,24 +198,12 @@ async function handleMta(url) {
             destination =
               getDestinationFromTrainId(trip.trainId) ||
               tripsData[trip.tripId.split("_").pop()] ||
+              stopNames[trip.lastStopId] || // the trip's last stop: works for any code not listed
               undefined;
           }
 
           const stopId = stop.stopId;
-          if (!stations[stopId]) {
-            const base = directionsData[stopId.slice(0, -1)];
-            const lastChar = stopId.slice(-1);
-            let direction = "Unknown";
-            if (base) {
-              if (lastChar === "S") direction = base.south_direction_label || "Unknown";
-              else if (lastChar === "N") direction = base.north_direction_label || "Unknown";
-            }
-            stations[stopId] = {
-              name: stopNames[stopId] || stopId,
-              direction,
-              trains: [],
-            };
-          }
+          if (!stations[stopId]) stations[stopId] = emptyStation(stopId);
 
           stations[stopId].trains.push({
             trainId: trip.routeId,
@@ -219,6 +219,11 @@ async function handleMta(url) {
 
     for (const station of Object.values(stations)) {
       station.trains.sort((a, b) => a.rawEta - b.rawEta);
+    }
+    // Requested stations with no upcoming trains still get an entry (empty list),
+    // so the clock can show "No trains" rather than drop the station.
+    for (const id of stationIds) {
+      if (!stations[id] && stopNames[id] && /[NS]$/.test(id)) stations[id] = emptyStation(id);
     }
 
     return json({ stations });

@@ -29,7 +29,7 @@ async function loadProtobuf() {
 // Helper functions
 function getDestinationFromTrainId(trainId) {
   if (!trainId) return null;
-  const match = trainId.match(/\d{4}\+?\s+([A-Z0-9\-\/]+)$/);
+  const match = trainId.match(/\d{4}\+?\s*([A-Z0-9\-\/]+)$/);
   if (match) {
     const codes = match[1].split('/');
     const destCode = codes.length >= 2 ? codes[1] : codes[0];

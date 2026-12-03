@@ -1,7 +1,8 @@
 // Pairing API: a clock shows a short code, a phone/laptop enters it and gets an
 // edit key, then uses that key to change the clock's config.
 //
-//   POST /api/device/:deviceId/pair   clock asks for a code       -> { code, expiresAt }
+//   POST /api/device/:deviceId/pair   clock asks for a code       -> { code, expiresAt, expiresIn }
+//   DELETE /api/device/:deviceId/pair clock cancels its code      -> { ok }
 //   GET  /api/device/:deviceId/config clock reads its config      -> { config, updatedAt, codeActive }
 //   POST /api/pair/:code              browser claims a code       -> { editKey, config }
 //   POST /api/edit  { editKey, config? }  browser reads or saves -> { config, updatedAt }
@@ -74,9 +75,16 @@ async function startPairing(env, deviceId) {
     )
       .bind(code, deviceId, expiresAt)
       .run();
-    if (result.meta.changes === 1) return json({ code, expiresAt });
+    // expiresIn lets the clock count down without trusting its own clock
+    // (a Pi has no clock battery, so its time can be off right after boot).
+    if (result.meta.changes === 1) return json({ code, expiresAt, expiresIn: CODE_TTL_MS });
   }
   return json({ error: "Could not create a code, try again" }, 503);
+}
+
+async function cancelPairing(env, deviceId) {
+  await env.DB.prepare("DELETE FROM pair_codes WHERE device_id = ?").bind(deviceId).run();
+  return json({ ok: true });
 }
 
 // Config for a device. With includeCode, also whether its pairing code is still
@@ -160,6 +168,7 @@ export async function handlePairing(request, env, url) {
     const deviceId = decodeURIComponent(m[1]);
     if (!DEVICE_ID_RE.test(deviceId)) return json({ error: "Invalid device id" }, 400);
     if (m[2] === "pair" && method === "POST") return startPairing(env, deviceId);
+    if (m[2] === "pair" && method === "DELETE") return cancelPairing(env, deviceId);
     if (m[2] === "config" && method === "GET") return getDeviceConfig(env, deviceId, { includeCode: true });
     return json({ error: "Method not allowed" }, 405);
   }
