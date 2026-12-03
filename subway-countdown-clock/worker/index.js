@@ -11,10 +11,8 @@
 //    trips that contain them.
 
 import { decodeTripUpdates, decodeAlerts, indexTripFeed, tripsForStops } from "./fast-decode.js";
-import tripsData from "../pages/api/trips-data.json";
-import stopNames from "./stop-names.json"; // slim copy of station-data.json (npm run worker:data)
-import directionsData from "../pages/api/directions-data.json";
-import destinationCodes from "../pages/api/destination-codes.json";
+// Lookup data from pages/api/*.json, regenerated with `npm run worker:data`.
+import { stopNames, directionsData, tripsData, destinationCodes } from "./data.generated.js";
 
 const MTA_BASE = "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/";
 
@@ -109,14 +107,33 @@ function secsToMins(time) {
   return `${minutes}m, ${seconds}s`;
 }
 
-// Workers run in UTC; the Pi ran server.js in New York time.
-const etaFormat = new Intl.DateTimeFormat("en-US", {
-  hour: "numeric",
-  minute: "2-digit",
+// Workers run in UTC; the Pi ran server.js in New York time. Intl is slow on a
+// cold Worker, so it's called once per request to get New York's UTC offset
+// (which handles daylight saving), and each time is then formatted by hand
+// like toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }).
+const offsetFormat = new Intl.DateTimeFormat("en-US", {
   timeZone: "America/New_York",
+  timeZoneName: "longOffset",
 });
-function convertEpoch(time) {
-  return etaFormat.format(new Date(time * 1000)).toLowerCase();
+
+// Seconds to add to a UTC epoch to get New York wall-clock time.
+function newYorkOffsetSeconds(epochSeconds) {
+  const name = offsetFormat
+    .formatToParts(new Date(epochSeconds * 1000))
+    .find((p) => p.type === "timeZoneName")?.value; // e.g. "GMT-05:00"
+  const m = name?.match(/GMT([+-])(\d{2}):(\d{2})/);
+  if (!m) return -5 * 3600;
+  const sign = m[1] === "-" ? -1 : 1;
+  return sign * (Number(m[2]) * 3600 + Number(m[3]) * 60);
+}
+
+function convertEpoch(time, offsetSeconds) {
+  const local = time + offsetSeconds;
+  const minutesOfDay = Math.floor((((local % 86400) + 86400) % 86400) / 60);
+  const h24 = Math.floor(minutesOfDay / 60);
+  const minute = minutesOfDay % 60;
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${h12}:${String(minute).padStart(2, "0")} ${h24 < 12 ? "am" : "pm"}`;
 }
 
 function json(data, status = 200) {
@@ -145,6 +162,9 @@ async function handleMta(url) {
     );
 
     const currentTime = Math.round(Date.now() / 1000);
+    // Trains shown are at most a couple of hours out, so one offset is fine
+    // (a DST change mid-list would shift those few times by an hour).
+    const nyOffset = newYorkOffsetSeconds(currentTime);
     const stations = {};
     const tripIds = new Set();
 
@@ -187,7 +207,7 @@ async function handleMta(url) {
           stations[stopId].trains.push({
             trainId: trip.routeId,
             destination: destination ?? null,
-            eta: convertEpoch(stop.departureTime),
+            eta: convertEpoch(stop.departureTime, nyOffset),
             minAway: secsToMins(timeDiff),
             rawEta: timeDiff,
             delay: Math.max(stop.departureDelay, stop.arrivalDelay),

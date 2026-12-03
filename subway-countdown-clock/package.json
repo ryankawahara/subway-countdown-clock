@@ -11,7 +11,7 @@
     "cf:dev": "npm run build && npx -y -p node@22 -- wrangler dev",
     "cf:deploy": "npm run build && npx -y -p node@22 -- wrangler deploy",
     "cf:tail": "npx -y -p node@22 -- wrangler tail",
-    "worker:data": "node worker/make-stop-names.mjs"
+    "worker:data": "node worker/make-data.mjs"
   },
   "dependencies": {
     "express": "^4.22.3",
