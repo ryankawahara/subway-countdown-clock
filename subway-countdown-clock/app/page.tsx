@@ -7,7 +7,7 @@
 // device, which can then choose stations. The ⚙️ button shows a new code, to
 // link another phone.
 
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Bullet, alertLines } from "./lib/lines";
 import { type ClockConfig, groupStations, normalizeConfig } from "./lib/config";
 
@@ -540,14 +540,11 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
                                 {station?.trains.slice(0, maxTrains).map((train, index) => (
                                   <div key={index} className="px-1 rounded bg-gray-700 flex items-center gap-1">
                                     <Bullet line={train.trainId} size="5vh" fontSize="3vh" />
-                                    <div className="flex-1 min-w-0 overflow-hidden flex items-center">
-                                      <span className="leading-tight line-clamp-2" style={{ fontSize: "clamp(0.7rem, 1.8vh, 0.9rem)" }}>
-                                        {train.destination}
-                                      </span>
-                                    </div>
+                                    <FitText text={train.destination || ""} />
                                     <div className="flex items-center flex-shrink-0">
                                       <span className="font-bold leading-none py-1" style={{ fontSize: minutesFont }}>
-                                        {minutesAway(train.rawEta)}m
+                                        {minutesAway(train.rawEta)}
+                                        <span style={{ fontSize: "0.25em" }}>m</span>
                                       </span>
                                     </div>
                                   </div>
@@ -669,6 +666,51 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Text as large as its box allows
+
+/**
+ * Fills the space left in a train row: the largest font size (up to 60% of
+ * the row's height) at which `text` fits, wrapping onto more lines if that
+ * lets it be bigger. Doesn't change the row's height.
+ */
+function FitText({ text, maxRatio = 0.6, minPx = 9 }: { text: string; maxRatio?: number; minPx?: number }) {
+  const box = useRef<HTMLDivElement>(null);
+  const inner = useRef<HTMLSpanElement>(null);
+
+  useLayoutEffect(() => {
+    const b = box.current;
+    const t = inner.current;
+    if (!b || !t) return;
+    const fit = () => {
+      const h = b.clientHeight;
+      if (!h || !b.clientWidth) return;
+      // Binary search for the largest size that fits in height and width.
+      let lo = minPx;
+      let hi = Math.max(minPx, Math.floor(h * maxRatio));
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        t.style.fontSize = `${mid}px`;
+        if (t.offsetHeight <= h && t.scrollWidth <= t.clientWidth) lo = mid;
+        else hi = mid - 1;
+      }
+      t.style.fontSize = `${lo}px`;
+    };
+    fit();
+    const ro = new ResizeObserver(fit);
+    ro.observe(b);
+    return () => ro.disconnect();
+  }, [text, maxRatio, minPx]);
+
+  return (
+    <div ref={box} className="relative flex-1 min-w-0 self-stretch overflow-hidden">
+      <span ref={inner} className="absolute inset-x-0 top-1/2 -translate-y-1/2 block leading-tight">
+        {text}
+      </span>
     </div>
   );
 }
