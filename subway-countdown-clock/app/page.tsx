@@ -125,7 +125,10 @@ function useClockSettings(deviceId: string | null): Settings {
     // Loop state; the React state above is copied from it.
     const saved = readCachedSettings(deviceId);
     const s = {
-      updatedAt: saved?.updatedAt ?? null,
+      // undefined: the first answer from the server is always applied. The
+      // saved copy only fills the screen until then (it may have been written
+      // by an older version of this page that didn't know every setting).
+      updatedAt: undefined as number | null | undefined,
       hasConfig: saved !== null,
       pairing: null as Pairing | null,
       linkedWaiting: false,
