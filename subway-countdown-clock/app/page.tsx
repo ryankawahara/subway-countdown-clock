@@ -532,6 +532,9 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
   const tickers = (activeAlerts.length > 0 ? 1 : 0) + (plannedAlerts.length > 0 ? 1 : 0);
   const rowVh = (88 - groupCount * 6 - tickers * 5.5) / (Math.max(1, groupCount) * perDirection) - 1.5;
   const minutesFont = `clamp(1.5rem, ${Math.min(8, rowVh).toFixed(2)}vh, 4rem)`;
+  // Every column has the same number of equal rows, filling its station's share
+  // of the screen (no gaps below short lists; rows line up across columns).
+  const rowsStyle = { gridTemplateRows: `repeat(${perDirection}, minmax(0, 1fr))` };
   const headingFont = "clamp(1rem, 2.5vh, 1.5rem)";
   const subFont = "clamp(0.75rem, 2vh, 1rem)";
 
@@ -600,7 +603,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
                               <h3 className="text-gray-400" style={{ fontSize: subFont }}>
                                 {station?.direction || (dir === "N" ? "Uptown" : "Downtown")}
                               </h3>
-                              <div className="flex flex-col flex-1 gap-1">
+                              <div className="grid flex-1 gap-1" style={rowsStyle}>
                                 {station?.trains.slice(0, maxTrains).map((train, index) => (
                                   <div key={index} className="px-1 rounded bg-gray-700 flex items-center gap-1">
                                     <Bullet line={train.trainId} size="5vh" fontSize="3vh" />
@@ -614,7 +617,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
                                   </div>
                                 ))}
                                 {(!station || station.trains.length === 0) && (
-                                  <div className="text-gray-500 py-2 flex-1 flex items-center" style={{ fontSize: subFont }}>
+                                  <div className="text-gray-500 flex items-center" style={{ fontSize: subFont, gridRow: "1 / -1" }}>
                                     No trains
                                   </div>
                                 )}
@@ -640,7 +643,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
                             <h3 className="text-gray-400 truncate" style={{ fontSize: subFont }}>
                               {stop.toward ? `To ${stop.toward}` : "Bus stop"}
                             </h3>
-                            <div className="flex flex-col flex-1 gap-1">
+                            <div className="grid flex-1 gap-1" style={rowsStyle}>
                               {buses.map((bus, index) => (
                                 <div key={index} className="px-1 rounded bg-gray-700 flex items-center gap-1">
                                   <BusBadge route={bus.route} height="5vh" />
@@ -660,7 +663,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
                                 </div>
                               ))}
                               {buses.length === 0 && (
-                                <div className="text-gray-500 py-2 flex-1 flex items-center" style={{ fontSize: subFont }}>
+                                <div className="text-gray-500 flex items-center" style={{ fontSize: subFont, gridRow: "1 / -1" }}>
                                   {data && !data.ok ? "Bus times unavailable" : "No buses"}
                                 </div>
                               )}
