@@ -9,16 +9,29 @@
 //    time, shared by every request this Worker instance handles; a request
 //    then finds its stops with a native string search and decodes only the
 //    trips that contain them.
+//
+// Flag LOW_CPU (wrangler.jsonc "vars"; "on" to enable) cuts CPU further:
+//  - inside matching trips, only the matched stops are decoded
+//    (tripsForStopsLean: same output, about 2.5x less work);
+//  - only the feeds for lines that normally stop at the requested stations are
+//    downloaded (stationFeeds). A train rerouted onto another line's tracks
+//    whose own feed isn't fetched won't show. Unknown stations fetch every feed.
 
-import { decodeTripUpdates, decodeAlerts, indexTripFeed, tripsForStops } from "./fast-decode.js";
+import {
+  decodeTripUpdates,
+  decodeAlerts,
+  indexTripFeed,
+  tripsForStops,
+  tripsForStopsLean,
+} from "./fast-decode.js";
 import { handlePairing } from "./pairing.js";
 // Lookup data from pages/api/*.json, regenerated with `npm run worker:data`.
-import { stopNames, directionsData, tripsData, destinationCodes } from "./data.generated.js";
+import { stopNames, directionsData, tripsData, destinationCodes, stationFeeds } from "./data.generated.js";
 
 const MTA_BASE = "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/";
 
-// All NYCT subway trip feeds. Every request uses all of them, so any station
-// works and trains rerouted onto another line's tracks still show up.
+// All NYCT subway trip feeds. Without LOW_CPU every request uses all of them,
+// so any station works and trains rerouted onto another line's tracks still show up.
 const TRIP_FEEDS = {
   ace: "nyct%2Fgtfs-ace",
   "1234567": "nyct%2Fgtfs",
@@ -70,11 +83,12 @@ function getTripFeedIndex(name) {
 }
 
 // Trip updates for one feed, keeping only `wantedStops` (null = every stop).
-async function getTripFeed(name, wantedStops) {
+async function getTripFeed(name, wantedStops, lean = false) {
   const index = await getTripFeedIndex(name);
   if (!index) return null;
   try {
-    return wantedStops ? tripsForStops(index, wantedStops) : decodeTripUpdates(index.bytes);
+    if (!wantedStops) return decodeTripUpdates(index.bytes);
+    return lean ? tripsForStopsLean(index, wantedStops) : tripsForStops(index, wantedStops);
   } catch (err) {
     console.error(`Feed ${name} could not be decoded:`, String(err));
     return null;
@@ -162,7 +176,21 @@ function emptyStation(stopId) {
   return { name: stopNames[stopId] || stopId, direction, trains: [] };
 }
 
-async function handleMta(url) {
+const isOn = (value) => ["on", "1", "true"].includes(String(value ?? "").toLowerCase());
+
+// Feeds needed for these stop ids, or every feed if any station is unknown.
+function feedsFor(stationIds) {
+  const names = new Set();
+  for (const id of stationIds) {
+    const base = /[NS]$/.test(id) ? id.slice(0, -1) : id;
+    const feeds = stationFeeds[base];
+    if (!feeds) return Object.keys(TRIP_FEEDS);
+    for (const name of feeds.split(",")) names.add(name);
+  }
+  return [...names];
+}
+
+async function handleMta(url, lowCpu) {
   const stationIds = url.searchParams.get("stations")?.split(",").filter(Boolean);
   if (!stationIds || stationIds.length === 0) {
     return json({ error: "Missing stations parameter" }, 400);
@@ -170,9 +198,8 @@ async function handleMta(url) {
   const wanted = new Set(stationIds);
 
   try {
-    const feeds = await Promise.all(
-      Object.keys(TRIP_FEEDS).map((name) => getTripFeed(name, wanted))
-    );
+    const feedNames = lowCpu ? feedsFor(stationIds) : Object.keys(TRIP_FEEDS);
+    const feeds = await Promise.all(feedNames.map((name) => getTripFeed(name, wanted, lowCpu)));
 
     const currentTime = Math.round(Date.now() / 1000);
     // Trains shown are at most a couple of hours out, so one offset is fine
@@ -295,7 +322,7 @@ export default {
 
     switch (url.pathname) {
       case "/api/mta":
-        return handleMta(url);
+        return handleMta(url, isOn(env.LOW_CPU));
       case "/api/service-alerts":
         return handleServiceAlerts(url);
       case "/api/feed-test":

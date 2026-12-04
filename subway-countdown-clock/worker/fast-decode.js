@@ -382,6 +382,100 @@ export function tripsForStops(index, wantedStops) {
   return { timestamp: index.timestamp, trips };
 }
 
+// Stop id of the StopTimeUpdate at [start, end), or null.
+function stopIdIn(buf, start, end) {
+  const r = new Reader(buf, start, end);
+  while (r.pos < end) {
+    const tag = r.uvarint();
+    if ((tag & 7) !== 2) {
+      r.skip(tag & 7);
+      continue;
+    }
+    const len = r.uvarint();
+    if (tag >>> 3 === 4) return asciiAt(buf, r.pos, len);
+    r.pos += len;
+  }
+  return null;
+}
+
+// Like readTripUpdate, but only the stop updates that contain a search hit
+// (sorted byte positions in `hits`) and the trip's last stop are looked inside;
+// every other stop update is skipped by its length.
+function readTripUpdateAt(buf, start, end, wanted, hits) {
+  const r = new Reader(buf, start, end);
+  let descStart = -1;
+  let descEnd = 0;
+  let lastStart = -1;
+  let lastEnd = 0;
+  let h = 0; // next hit to place
+  const stops = [];
+
+  while (r.pos < end) {
+    const tag = r.uvarint();
+    const wire = tag & 7;
+    if (wire !== 2) {
+      r.skip(wire);
+      continue;
+    }
+    const field = tag >>> 3;
+    const len = r.uvarint();
+    const fEnd = r.pos + len;
+    if (field === 1) {
+      descStart = r.pos;
+      descEnd = fEnd;
+    } else if (field === 2) {
+      lastStart = r.pos;
+      lastEnd = fEnd;
+      while (h < hits.length && hits[h] < r.pos) h++;
+      if (h < hits.length && hits[h] < fEnd) {
+        readStopTimeUpdate(new Reader(buf, r.pos, fEnd), fEnd, wanted, stops);
+      }
+    }
+    r.pos = fEnd;
+  }
+
+  if (stops.length === 0) return null;
+  const lastStopId = lastStart >= 0 ? stopIdIn(buf, lastStart, lastEnd) : null;
+  const trip = { tripId: null, routeId: null, trainId: null, lastStopId, stops };
+  if (descStart >= 0) readTripDescriptor(buf, descStart, descEnd, trip);
+  return trip;
+}
+
+/**
+ * Same result as tripsForStops, with less CPU: inside each matching trip it
+ * decodes only the matched stop updates and the last stop's id, instead of
+ * walking every field of every stop update. (Worker flag LOW_CPU.)
+ * @param {ReturnType<typeof indexTripFeed>} index
+ * @param {Set<string>} wantedStops
+ */
+export function tripsForStopsLean(index, wantedStops) {
+  const { bytes, text, ranges } = index;
+  const wanted = new Set();
+  const hits = new Map(); // trip index -> byte positions of matches inside it
+
+  for (const id of wantedStops) {
+    const key = packStopId(id);
+    if (key < 0) continue;
+    wanted.add(key);
+    const pattern = "\x22" + String.fromCharCode(id.length) + id;
+    for (let p = text.indexOf(pattern); p !== -1; p = text.indexOf(pattern, p + 1)) {
+      const trip = findTrip(ranges, p);
+      if (trip === -1) continue;
+      const list = hits.get(trip);
+      if (list) list.push(p);
+      else hits.set(trip, [p]);
+    }
+  }
+
+  const trips = [];
+  for (const i of [...hits.keys()].sort((a, b) => a - b)) {
+    const list = hits.get(i).sort((a, b) => a - b);
+    const trip = readTripUpdateAt(bytes, ranges[i * 2], ranges[i * 2 + 1], wanted, list);
+    if (trip) trips.push(trip);
+  }
+  return { timestamp: index.timestamp, trips };
+}
+
 /**
  * Decode one GTFS-realtime trip feed.
  * @param {Uint8Array} bytes  raw feed

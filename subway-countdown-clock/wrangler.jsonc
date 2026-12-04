@@ -20,6 +20,11 @@
       "migrations_dir": "migrations"
     }
   ],
+  // Feature flags. LOW_CPU: decode less and fetch only the feeds a request's
+  // stations need (see worker/index.js). Set to "off" to go back.
+  "vars": {
+    "LOW_CPU": "on"
+  },
   "observability": {
     "enabled": true
   }

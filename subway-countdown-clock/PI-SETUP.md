@@ -1,208 +1,89 @@
-# Raspberry Pi Setup Guide
+# Raspberry Pi setup
 
-This guide will help you set up the Subway Countdown Clock on your Raspberry Pi Zero 2 W with Elecrow touchscreen in fullscreen, portrait mode, and always-on.
+The clock runs on Cloudflare. The Pi only shows it in the surf browser: no
+Node, no local server. That leaves the Pi Zero 2 W's 512 MB for the browser.
 
-## Prerequisites
+Tested target: Raspberry Pi Zero 2 W, Raspberry Pi OS (Bookworm or later, the
+default Wayland desktop), 480×800 touchscreen.
 
-- Raspberry Pi Zero 2 W with Raspberry Pi OS installed
-- Elecrow 480x800 touchscreen connected
-- Node.js installed (v18 or later)
-- Project cloned and dependencies installed (`npm install`)
+## Install
 
-## Quick Setup
-
-### 1. Run the setup script
+Over SSH or in a terminal on the Pi:
 
 ```bash
-chmod +x setup-pi.sh
-./setup-pi.sh
+curl -fsSL https://raw.githubusercontent.com/ryankawahara/subway-countdown-clock/cloudflare/subway-countdown-clock/setup-pi.sh | bash
 ```
 
-This script will:
-- Install Chromium browser
-- Install `unclutter` to hide the mouse cursor
-- Configure autostart to launch in kiosk mode
-- Disable screen blanking
+It asks for your password once (for `sudo`). When it finishes, the screen shows
+a 4-letter code. On your phone, scan the QR code or open
+`https://subway-countdown-clock.ryryk1.workers.dev/setup`, enter the code and
+pick your stations. Then reboot once (`sudo reboot`) so the watchdog turns on
+and you can see the clock start by itself.
 
-### 2. Build and start the app
+The script is safe to run again. It:
 
-For production (recommended):
-```bash
-npm run build
-npm start
-```
+1. **Stops the old local version.** It removes the pm2 app `subway-clock`,
+   stops `node server.js` / `next start`, closes surf, and comments out lines
+   that started the old version at login (in `~/.config/labwc/autostart`,
+   `~/.config/autostart/`, `~/.bashrc`, your crontab and similar). Backups end
+   in `.bak-<date>`.
+2. **Installs surf** if it's missing.
+3. **Gives this clock a permanent id** (`~/.config/subway-clock/device-id`) and
+   installs the `subway-clock` command.
+4. **Starts the clock at login** (`~/.config/autostart/subway-clock.desktop`).
+5. **Keeps the Pi from freezing or sleeping:**
+   - compressed swap in RAM (zram) instead of grinding on the SD card
+   - the hardware watchdog, which reboots the Pi if it hangs
+   - a restart every night at 4 AM
+   - screen blanking and Wi-Fi power saving off
+   - logs kept across restarts, so `journalctl -b -1` shows what happened
+     before a freeze
 
-Or for development:
-```bash
-npm run dev
-```
-
-### 3. Configure your display
-
-1. Open a browser and go to `http://localhost:3000/setup`
-2. Select your subway line (e.g., "A/C/E" or "1/2/3")
-3. Select your stations by tapping Northbound or Southbound
-4. Set display mode to **"Portrait"** (480x800)
-5. Click "Save & Go"
-
-### 4. Reboot
+## Everyday commands
 
 ```bash
-sudo reboot
+subway-clock            # start or restart the clock
+subway-clock stop       # close it
+subway-clock url        # print its address (includes the device id)
 ```
 
-After reboot, the display will automatically launch in fullscreen!
+If surf crashes, it's reopened within 5 seconds.
 
-## What Gets Configured
+To change stations, use the phone that's linked. To link a different phone, tap
+the screen, then the ⚙️ button, and enter the new code on that phone.
 
-### Kiosk Mode
-- Chromium launches automatically in fullscreen kiosk mode
-- No browser UI elements visible
-- Points to `http://localhost:3000`
+## Moving the clock to a new SD card
 
-### Always-On Display
-- Screen blanking disabled via `xset s off`
-- DPMS (Display Power Management) disabled
-- Wake Lock API in the app keeps screen active
-
-### Auto-Hide Cursor
-- `unclutter` hides the mouse cursor after 0.5 seconds of inactivity
-
-## Manual Configuration (Advanced)
-
-If you need to manually configure, here's what the script does:
-
-### 1. Create autostart file
-
-Edit `~/.config/lxsession/LXDE-pi/autostart`:
-
-```bash
-@lxpanel --profile LXDE-pi
-@pcmanfm --desktop --profile LXDE-pi
-@xscreensaver -no-splash
-
-# Disable screen blanking
-@xset s off
-@xset -dpms
-@xset s noblank
-
-# Hide mouse cursor
-@unclutter -idle 0.5 -root
-
-# Start Chromium in kiosk mode
-@chromium-browser --noerrdialogs --disable-infobars --kiosk --disable-session-crashed-bubble --disable-restore-session-state http://localhost:3000
-```
-
-### 2. Install required packages
-
-```bash
-sudo apt-get update
-sudo apt-get install -y chromium-browser unclutter
-```
-
-### 3. Disable screen blanking immediately
-
-```bash
-xset s off
-xset -dpms
-xset s noblank
-```
-
-## Running on Boot with PM2 (Recommended for Production)
-
-To ensure the Node.js app starts automatically on boot:
-
-### 1. Install PM2
-
-```bash
-sudo npm install -g pm2
-```
-
-### 2. Build the app
-
-```bash
-npm run build
-```
-
-### 3. Start with PM2
-
-```bash
-pm2 start npm --name "subway-clock" -- start
-```
-
-### 4. Save PM2 configuration
-
-```bash
-pm2 save
-```
-
-### 5. Setup PM2 to run on startup
-
-```bash
-pm2 startup
-```
-
-This will output a command - **run that command** (it will start with `sudo`).
-
-### 6. Verify it's running
-
-```bash
-pm2 list
-```
+Copy `~/.config/subway-clock/device-id` to the new card to keep the same clock
+and its settings. Without it, the new install shows a code and you pair again.
 
 ## Troubleshooting
 
-### Display rotated incorrectly
-If the screen is rotated 180 degrees, add to `/boot/config.txt`:
-```
-lcd_rotate=2
-```
+**Black screen, touch does nothing, SSH drops.** The Pi probably ran out of
+memory and froze. After it restarts (the watchdog or the 4 AM restart does it,
+or unplug it), check:
 
-### Touch not working
-Make sure the touchscreen drivers are installed. For Elecrow displays, you may need to run their setup script.
-
-### App not starting on boot
-Check PM2 status:
 ```bash
-pm2 list
-pm2 logs subway-clock
+journalctl -b -1 -k | grep -iE "out of memory|oom|under-voltage"
+journalctl -b -1 -n 40
 ```
 
-### Chromium not launching
-Check the autostart file exists:
+**`vcgencmd get_throttled` isn't `throttled=0x0`.** The power supply is too
+weak. Use the official 5 V 2.5 A supply.
+
+**Screen rotated wrong.** Rotation is a desktop setting, not part of the clock:
+`wlr-randr --output HDMI-A-1 --transform 270` (or set it in Screen
+Configuration).
+
+**`subway-clock: command not found`.** Open a new terminal, or run
+`~/.local/bin/subway-clock`.
+
+## Going back to the old local version
+
 ```bash
-cat ~/.config/lxsession/LXDE-pi/autostart
+subway-clock stop
+rm ~/.config/autostart/subway-clock.desktop
 ```
 
-### Screen still blanking
-Run these commands again after reboot:
-```bash
-xset s off
-xset -dpms
-xset s noblank
-```
-
-## Accessing Settings After Setup
-
-Since the app runs in kiosk mode, you have two options to change settings:
-
-### Option 1: SSH into the Pi
-1. SSH from another computer: `ssh pi@<pi-ip-address>`
-2. Kill Chromium: `pkill chromium`
-3. Open browser manually and go to `http://localhost:3000/setup`
-4. Make changes
-5. Reboot: `sudo reboot`
-
-### Option 2: Use the gear icon
-1. Tap anywhere on the display to show the gear icon
-2. Tap the gear icon to go to `/setup`
-3. Make your changes
-4. Tap "Save & Go" to return to the display
-
-## Display Modes
-
-- **Normal**: Large text, best for desktop/tablet viewing
-- **Compact** (800x480): Horizontal layout for 7" landscape displays
-- **Portrait** (480x800): Vertical layout for 5" portrait displays like Elecrow
-
-Choose **Portrait** mode for your Elecrow 480x800 touchscreen.
+Then restore the `.bak-<date>` files the script made, and start the old
+version the way you did before (for example `pm2 start npm --name subway-clock -- start`).

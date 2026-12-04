@@ -14,7 +14,8 @@
     "worker:data": "node worker/make-data.mjs",
     "cf:migrate": "npx -y -p node@22 -- wrangler d1 migrations apply subway-clock --remote",
     "cf:migrate:local": "npx -y -p node@22 -- wrangler d1 migrations apply subway-clock --local",
-    "stations:data": "node scripts/make-stations.mjs"
+    "stations:data": "node scripts/make-stations.mjs",
+    "stations:routes": "node scripts/make-station-routes.mjs"
   },
   "dependencies": {
     "express": "^4.22.3",
