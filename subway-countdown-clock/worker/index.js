@@ -30,7 +30,14 @@ import {
 import { handlePairing } from "./pairing.js";
 import { getBusStops, BUS_STOP_RE, MAX_BUS_STOPS } from "./bus.js";
 // Lookup data from pages/api/*.json, regenerated with `npm run worker:data`.
-import { stopNames, directionsData, tripsData, destinationCodes, stationFeeds } from "./data.generated.js";
+import {
+  stopNames,
+  directionsData,
+  tripsData,
+  destinationCodes,
+  stationFeeds,
+  stationNames,
+} from "./data.generated.js";
 
 const MTA_BASE = "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/";
 
@@ -119,6 +126,24 @@ function getDestinationFromTrainId(trainId) {
     if (destinationCodes[destCode]) return destinationCodes[destCode];
   }
   return null;
+}
+
+const squash = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+// Where a trip ends. The trip's own last stop is the truth (it follows
+// reroutes and short turns); the destination code in the train id is only
+// used for a more specific name of that same stop ("96 St-2 Av" for "96 St"),
+// because codes mean different stops on different lines: 59S is 59 St-
+// Columbus Circle on the A and D, but 59 St in Brooklyn on the R.
+function destinationFor(trip) {
+  const byCode = getDestinationFromTrainId(trip.trainId);
+  const base = trip.lastStopId ? trip.lastStopId.replace(/[NS]$/, "") : null;
+  const last = (base && stationNames[base]) || stopNames[trip.lastStopId];
+  if (last) {
+    if (byCode && byCode.length > last.length && squash(byCode).startsWith(squash(last))) return byCode;
+    return last;
+  }
+  return byCode || tripsData[trip.tripId.split("_").pop()] || undefined;
 }
 
 function secsToMins(time) {
@@ -233,13 +258,7 @@ async function handleMta(url, env) {
           const timeDiff = stop.departureTime - currentTime;
           if (timeDiff <= 0) continue;
 
-          if (destination === null) {
-            destination =
-              getDestinationFromTrainId(trip.trainId) ||
-              tripsData[trip.tripId.split("_").pop()] ||
-              stopNames[trip.lastStopId] || // the trip's last stop: works for any code not listed
-              undefined;
-          }
+          if (destination === null) destination = destinationFor(trip);
 
           const stopId = stop.stopId;
           if (!stations[stopId]) stations[stopId] = emptyStation(stopId);
