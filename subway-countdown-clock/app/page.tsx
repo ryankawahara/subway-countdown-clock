@@ -740,9 +740,9 @@ function FitText({ text, maxRatio = 0.6, minPx = 9 }: { text: string; maxRatio?:
 const TICKER_PX_PER_SEC = 70;
 
 /**
- * One alert at a time: the bullets of its lines that are on screen stay put on
- * the left, and the text scrolls in from the right and out behind them. Then
- * the next alert.
+ * One alert at a time: the bullets of the lines it covers stay put on the
+ * left, and the text scrolls in from the right and out behind them. Then the
+ * next alert.
  */
 function AlertTicker({
   alerts,
@@ -777,8 +777,11 @@ function AlertTicker({
 
   if (!alert) return null;
 
-  // Affected lines that are on screen, one bullet per look (6 and 6X are both drawn).
-  const bullets = [...new Set(alert.affectedLines.filter((l) => visibleLines.has(l)))];
+  // Every line the alert covers (it's shown because at least one is on screen),
+  // the ones on screen first.
+  const bullets = [...new Set(alert.affectedLines)].sort(
+    (x, y) => Number(visibleLines.has(y)) - Number(visibleLines.has(x))
+  );
 
   return (
     <div
