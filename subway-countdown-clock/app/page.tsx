@@ -528,9 +528,29 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
 
   // Portrait sizing: big minutes shrink when needed so every row fits the
   // screen: ~88vh to share once the time is shown, ~6vh per station or bus
-  // stop heading, ~5.5vh per alert ticker, ~1.5vh padding per row.
-  const tickers = (activeAlerts.length > 0 ? 1 : 0) + (plannedAlerts.length > 0 ? 1 : 0);
-  const rowVh = (88 - groupCount * 6 - tickers * 5.5) / (Math.max(1, groupCount) * perDirection) - 1.5;
+  // stop heading, ~5vh per alert bar, ~1.5vh padding per row.
+  // Portrait: each station has its own alert bar, for the lines on screen there
+  // (service changes first, then planned work, as the server sorts them).
+  const linesAt = (base: string, dirs: ("N" | "S")[]) => {
+    const lines = new Set<string>();
+    for (const dir of dirs) {
+      for (const t of mtaData?.stations[base + dir]?.trains.slice(0, perDirection) ?? []) {
+        for (const l of alertLines(t.trainId)) lines.add(l);
+      }
+    }
+    return lines;
+  };
+  const stationAlerts = new Map(
+    groups.map(({ base, dirs }) => {
+      const lines = linesAt(base, dirs);
+      return [base, { lines, alerts: currentAlerts.filter((a) => a.affectedLines.some((l) => lines.has(l))) }];
+    })
+  );
+  const tickers =
+    displayMode === "portrait"
+      ? [...stationAlerts.values()].filter((x) => x.alerts.length > 0).length
+      : (activeAlerts.length > 0 ? 1 : 0) + (plannedAlerts.length > 0 ? 1 : 0);
+  const rowVh = (88 - groupCount * 6 - tickers * 5) / (Math.max(1, groupCount) * perDirection) - 1.5;
   const minutesFont = `clamp(1.5rem, ${Math.min(8, rowVh).toFixed(2)}vh, 4rem)`;
   // Every column has the same number of equal rows, filling its station's share
   // of the screen (no gaps below short lists; rows line up across columns).
@@ -565,10 +585,12 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
           <div className="flex items-center justify-between mb-1">
             <h1 className="text-lg font-bold">{timeString}</h1>
           </div>
-          <div className="space-y-1">
-            <AlertTicker alerts={activeAlerts} visibleLines={visibleLines} className="bg-red-600" onOpen={setExpandedAlert} />
-            <AlertTicker alerts={plannedAlerts} visibleLines={visibleLines} className="bg-blue-600" onOpen={setExpandedAlert} />
-          </div>
+          {displayMode === "compact" && (
+            <div className="space-y-1">
+              <AlertTicker alerts={activeAlerts} visibleLines={visibleLines} onOpen={setExpandedAlert} />
+              <AlertTicker alerts={plannedAlerts} visibleLines={visibleLines} onOpen={setExpandedAlert} />
+            </div>
+          )}
         </div>
       )}
 
@@ -590,11 +612,15 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
               <div className="flex flex-col flex-1 justify-between gap-1">
                 {groups.map(({ base, dirs }) => {
                   const maxTrains = perDirection;
+                  const here = stationAlerts.get(base);
                   return (
                     <div key={base} className="flex-1 flex flex-col">
                       <h2 className="font-bold" style={{ fontSize: headingFont }}>
                         {stationName(base)}
                       </h2>
+                      {here && here.alerts.length > 0 && (
+                        <AlertTicker alerts={here.alerts} visibleLines={here.lines} onOpen={setExpandedAlert} small />
+                      )}
                       <div className={`grid ${dirs.length > 1 ? "grid-cols-2" : "grid-cols-1"} gap-2 flex-1`}>
                         {dirs.map((dir) => {
                           const station = mtaData.stations[base + dir];
@@ -896,18 +922,19 @@ const TICKER_PX_PER_SEC = 70;
 /**
  * One alert at a time: the bullets of the lines it covers stay put on the
  * left, and the text scrolls in from the right and out behind them. Then the
- * next alert.
+ * next alert. Red for service changes, blue for planned work; "2/3" on the
+ * right when there's more than one.
  */
 function AlertTicker({
   alerts,
   visibleLines,
-  className,
   onOpen,
+  small = false,
 }: {
   alerts: ServiceAlert[];
   visibleLines: Set<string>;
-  className: string;
   onOpen: (alert: ServiceAlert) => void;
+  small?: boolean;
 }) {
   const [turn, setTurn] = useState(0);
   const lane = useRef<HTMLDivElement>(null);
@@ -939,7 +966,8 @@ function AlertTicker({
 
   return (
     <div
-      className={`${className} text-white pl-2 pr-0 py-1.5 rounded text-base cursor-pointer flex items-center gap-2`}
+      className={`${alert.isPlanned ? "bg-blue-600" : "bg-red-600"} text-white pl-1.5 rounded cursor-pointer flex items-center gap-2 ${small ? "py-0.5 my-0.5" : "py-1.5 text-base"}`}
+      style={small ? { fontSize: "clamp(0.8rem, 2.1vh, 1.1rem)" } : undefined}
       onClick={(e) => {
         e.stopPropagation();
         onOpen(alert);
@@ -947,7 +975,7 @@ function AlertTicker({
     >
       <div className="flex gap-1 flex-shrink-0">
         {bullets.map((line) => (
-          <Bullet key={line} line={line} size="1.6rem" fontSize="0.9rem" />
+          <Bullet key={line} line={line} size={small ? "1.3rem" : "1.6rem"} fontSize={small ? "0.75rem" : "0.9rem"} />
         ))}
       </div>
       <div ref={lane} className="flex-1 min-w-0 overflow-hidden">
@@ -955,6 +983,12 @@ function AlertTicker({
           {headerText}
         </div>
       </div>
+      {alerts.length > 1 && (
+        <span className="flex-shrink-0 font-semibold tabular-nums bg-black/25 self-stretch flex items-center px-1.5 rounded-r" style={{ fontSize: "0.8em" }}>
+          {(turn % alerts.length) + 1}/{alerts.length}
+        </span>
+      )}
+      {alerts.length <= 1 && <span className="w-1" />}
     </div>
   );
 }
