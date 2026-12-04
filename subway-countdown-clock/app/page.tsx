@@ -9,7 +9,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Bullet, BusBadge, alertLines } from "./lib/lines";
-import { type ClockConfig, groupBuses, groupStations, normalizeConfig } from "./lib/config";
+import { type ClockConfig, type StationGroup, groupBuses, groupStations, normalizeConfig } from "./lib/config";
 
 /** Bus Time's distance text, short enough for a row: "2 stops away" -> "2 stops". */
 function shortDistance(distance: string | null) {
@@ -387,7 +387,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
 
   const stationsKey = config.stations.join(",");
   const busKey = config.buses.map((b) => b.id).join(",");
-  const groups = groupStations(config.stations);
+  const groups = groupStations(config.stations, config.combine);
 
   // ⚙️ button: shown for a few seconds at start and after each tap.
   const revealButton = () => {
@@ -500,15 +500,32 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
   const minutesAway = (rawEta: number) => (rawEta < 60 ? "0" : String(Math.floor(rawEta / 60)));
   const stationName = (base: string) =>
     mtaData?.stations[`${base}N`]?.name || mtaData?.stations[`${base}S`]?.name || base;
+  // A group's name; for a combined complex, the name most of its stations
+  // share (Times Sq-42 St, not also 42 St-Port Authority Bus Terminal).
+  const groupName = (g: StationGroup) => {
+    const names = g.bases.map(stationName);
+    const count = (n: string) => names.filter((x) => x === n).length;
+    return names.reduce((best, n) => (count(n) > count(best) ? n : best), names[0]);
+  };
+  // One direction of a group; a combined complex merges its stations' trains by time.
+  const groupStation = (g: StationGroup, dir: "N" | "S"): StationData | undefined => {
+    const parts = g.ids[dir].map((id) => mtaData?.stations[id]).filter((x): x is StationData => !!x);
+    if (parts.length <= 1) return parts[0];
+    return {
+      name: groupName(g),
+      direction: [...new Set(parts.map((p) => p.direction))].join(" / "),
+      trains: parts.flatMap((p) => p.trains).sort((a, b) => a.rawEta - b.rawEta),
+    };
+  };
 
   // Lines with a train on screen right now ("6X" counts as 6X and 6).
   const busGroups = groupBuses(config.buses); // both sides of a street together, like a station
   const groupCount = groups.length + busGroups.length; // stations and bus stops on screen
   const perDirection = trainsShown(displayMode, groupCount);
   const visibleLines = new Set<string>();
-  if (mtaData) {
-    for (const id of config.stations) {
-      for (const t of mtaData.stations[id]?.trains.slice(0, perDirection) ?? []) {
+  for (const g of groups) {
+    for (const dir of g.dirs) {
+      for (const t of groupStation(g, dir)?.trains.slice(0, perDirection) ?? []) {
         for (const l of alertLines(t.trainId)) visibleLines.add(l);
       }
     }
@@ -534,19 +551,19 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
   // stop heading, ~5vh per alert bar, ~1.5vh padding per row.
   // Portrait: each station has its own alert bar, for the lines on screen there
   // (service changes first, then planned work, as the server sorts them).
-  const linesAt = (base: string, dirs: ("N" | "S")[]) => {
+  const linesAt = (g: StationGroup) => {
     const lines = new Set<string>();
-    for (const dir of dirs) {
-      for (const t of mtaData?.stations[base + dir]?.trains.slice(0, perDirection) ?? []) {
+    for (const dir of g.dirs) {
+      for (const t of groupStation(g, dir)?.trains.slice(0, perDirection) ?? []) {
         for (const l of alertLines(t.trainId)) lines.add(l);
       }
     }
     return lines;
   };
   const stationAlerts = new Map(
-    groups.map(({ base, dirs }) => {
-      const lines = linesAt(base, dirs);
-      return [base, { lines, alerts: currentAlerts.filter((a) => a.affectedLines.some((l) => lines.has(l))) }];
+    groups.map((g) => {
+      const lines = linesAt(g);
+      return [g.key, { lines, alerts: currentAlerts.filter((a) => a.affectedLines.some((l) => lines.has(l))) }];
     })
   );
   const tickers =
@@ -613,23 +630,24 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
             ) : displayMode === "portrait" ? (
               // Portrait: 480x800, fills the screen
               <div className="flex flex-col flex-1 justify-between gap-1">
-                {groups.map(({ base, dirs }) => {
+                {groups.map((g) => {
+                  const { key, dirs } = g;
                   const maxTrains = perDirection;
-                  const here = stationAlerts.get(base);
+                  const here = stationAlerts.get(key);
                   return (
-                    <div key={base} className="flex-1 flex flex-col">
-                      <h2 className="font-bold" style={{ fontSize: headingFont }}>
-                        {stationName(base)}
+                    <div key={key} className="flex-1 flex flex-col min-w-0">
+                      <h2 className="font-bold truncate" style={{ fontSize: headingFont }}>
+                        {groupName(g)}
                       </h2>
                       {here && here.alerts.length > 0 && (
                         <AlertTicker alerts={here.alerts} visibleLines={here.lines} onOpen={setExpandedAlert} small />
                       )}
                       <div className={`grid ${dirs.length > 1 ? "grid-cols-2" : "grid-cols-1"} gap-2 flex-1`}>
                         {dirs.map((dir) => {
-                          const station = mtaData.stations[base + dir];
+                          const station = groupStation(g, dir);
                           return (
-                            <div key={dir} className="flex flex-col">
-                              <h3 className="text-gray-400" style={{ fontSize: subFont }}>
+                            <div key={dir} className="flex flex-col min-w-0">
+                              <h3 className="text-gray-400 truncate" style={{ fontSize: subFont }}>
                                 {station?.direction || (dir === "N" ? "Uptown" : "Downtown")}
                               </h3>
                               <div className="grid flex-1 gap-1" style={rowsStyle}>
@@ -707,12 +725,12 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
             ) : displayMode === "compact" ? (
               // Compact: 2 columns, 800x480
               <div className="grid grid-cols-2 gap-3">
-                {groups.map(({ base, dirs }) => (
-                  <div key={base} className="text-xs">
-                    <h2 className="text-sm font-semibold mb-1">{stationName(base)}</h2>
-                    {dirs.map((dir) => {
-                      const id = base + dir;
-                      const station = mtaData.stations[id];
+                {groups.map((g) => (
+                  <div key={g.key} className="text-xs">
+                    <h2 className="text-sm font-semibold mb-1">{groupName(g)}</h2>
+                    {g.dirs.map((dir) => {
+                      const id = g.key + dir;
+                      const station = groupStation(g, dir);
                       if (!station) return null;
                       return (
                         <div key={dir} className="mb-2">

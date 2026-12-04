@@ -1,5 +1,7 @@
 // Writes app/lib/stations.json, the station list the /setup page searches:
-//   [{ id, name, borough, lines: ["A","C"], north: "Uptown", south: "Downtown" }, ...]
+//   [{ id, name, borough, lines: ["A","C"], north: "Uptown", south: "Downtown", complex }, ...]
+// complex: the MTA's station complex id, shared by stations you can transfer
+// between inside (Times Sq: 1/2/3, N/Q/R/W, 7, S and the A/C/E at Port Authority).
 //
 // Source: the MTA's public "MTA Subway Stations" dataset on data.ny.gov.
 // Run with `npm run stations:data` to refresh it (only needed when stations change).
@@ -36,7 +38,7 @@ const col = (name) => {
   return i;
 };
 const c = {
-  id: col("gtfs_stop_id"), name: col("stop_name"), borough: col("borough"),
+  id: col("gtfs_stop_id"), name: col("stop_name"), borough: col("borough"), complex: col("complex_id"),
   routes: col("daytime_routes"), north: col("north_direction_label"), south: col("south_direction_label"),
 };
 
@@ -49,8 +51,17 @@ const stations = rows
     lines: r[c.routes].split(" ").filter(Boolean).map((l) => (l === "SIR" ? "SI" : l)),
     north: r[c.north] || "",
     south: r[c.south] || "",
+    complex: r[c.complex],
   }))
   .sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }) || a.id.localeCompare(b.id));
 
 writeFileSync(new URL("../app/lib/stations.json", import.meta.url), JSON.stringify(stations) + "\n");
+
+// app/lib/complexes.json: { stationId: complexId } for complexes with more
+// than one station, small enough for the clock page to load.
+const members = {};
+for (const st of stations) (members[st.complex] ??= []).push(st.id);
+const complexes = {};
+for (const [cx, ids] of Object.entries(members)) if (ids.length > 1) for (const id of ids) complexes[id] = cx;
+writeFileSync(new URL("../app/lib/complexes.json", import.meta.url), JSON.stringify(complexes) + "\n");
 console.log(`Wrote app/lib/stations.json (${stations.length} stations)`);

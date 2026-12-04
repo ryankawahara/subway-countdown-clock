@@ -12,13 +12,33 @@ import {
   DEFAULT_CONFIG,
   DISPLAY_MODES,
   MAX_BUS_STOPS,
+  complexOfStation,
+  flattenGroups,
   groupStations,
   normalizeConfig,
 } from "../lib/config";
 
-type Station = { id: string; name: string; borough: string; lines: string[]; north: string; south: string };
+type Station = { id: string; name: string; borough: string; lines: string[]; north: string; south: string; complex: string };
 const STATIONS = stationList as Station[];
 const BY_ID = new Map(STATIONS.map((s) => [s.id, s]));
+// Complexes with more than one station: complex id -> its stations.
+const COMPLEX_MEMBERS = new Map<string, Station[]>();
+for (const s of STATIONS) {
+  if (!complexOfStation(s.id)) continue;
+  const list = COMPLEX_MEMBERS.get(s.complex) ?? [];
+  list.push(s);
+  COMPLEX_MEMBERS.set(s.complex, list);
+}
+const unique = <T,>(xs: T[]) => [...new Set(xs)];
+/** "Times Sq-42 St / 42 St-Port Authority Bus Terminal" */
+const namesOf = (stations: Station[]) => unique(stations.map((s) => s.name)).join(" / ");
+/** Every line at these stations, each once, in the usual order. */
+const linesOf = (stations: Station[]) => LINES.filter((l) => stations.some((s) => s.lines.includes(l)));
+/** "Uptown / Queens", or null if no train leaves these stations that way. */
+function directionsOf(stations: Station[], dir: "N" | "S") {
+  const labels = unique(stations.map((s) => directionLabel(s, dir)).filter((x): x is string => !!x));
+  return labels.length ? labels.join(" / ") : null;
+}
 const LINES = ["1", "2", "3", "4", "5", "6", "7", "A", "C", "E", "B", "D", "F", "M", "G", "J", "Z", "L", "N", "Q", "R", "W", "S", "SI"];
 const CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
 const EDIT_KEY = "clockEditKey";
@@ -181,17 +201,26 @@ function Editor({ saved, onSaved, onUnlink }: { saved: ClockConfig | null; onSav
   const [status, setStatus] = useState<{ kind: "ok" | "err" | "busy"; text: string } | null>(null);
 
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved ?? DEFAULT_CONFIG) || !saved;
-  const groups = groupStations(draft.stations);
+  const groups = groupStations(draft.stations, draft.combine);
   // Changes are functions of the latest draft, so quick taps don't undo each other.
   const update = (change: (d: ClockConfig) => Partial<ClockConfig>) => {
     setDraft((d) => ({ ...d, ...change(d) }));
     setStatus(null);
   };
 
+  /** Add or remove stops; `combine` also shows that complex as one station. */
+  function setStops(ids: string[], on: boolean, combine?: string) {
+    update((d) => {
+      const stations = on ? [...d.stations, ...ids.filter((id) => !d.stations.includes(id))] : d.stations.filter((s) => !ids.includes(s));
+      let cx = combine && on && !d.combine.includes(combine) ? [...d.combine, combine] : d.combine;
+      // A complex with none of its stations left is no longer combined.
+      cx = cx.filter((c) => stations.some((id) => complexOfStation(id.slice(0, -1)) === c));
+      return { stations, combine: cx };
+    });
+  }
+
   function toggle(id: string) {
-    update((d) => ({
-      stations: d.stations.includes(id) ? d.stations.filter((s) => s !== id) : [...d.stations, id],
-    }));
+    setStops([id], !draft.stations.includes(id));
   }
 
   function toggleBus(stop: BusStop) {
@@ -216,11 +245,11 @@ function Editor({ saved, onSaved, onUnlink }: { saved: ClockConfig | null; onSav
 
   function moveGroup(index: number, by: -1 | 1) {
     update((d) => {
-      const g = groupStations(d.stations);
+      const g = groupStations(d.stations, d.combine);
       const j = index + by;
       if (j < 0 || j >= g.length) return {};
       [g[index], g[j]] = [g[j], g[index]];
-      return { stations: g.flatMap(({ base, dirs }) => dirs.map((dir) => base + dir)) };
+      return { stations: flattenGroups(g) };
     });
   }
 
@@ -251,10 +280,10 @@ function Editor({ saved, onSaved, onUnlink }: { saved: ClockConfig | null; onSav
           <p className="text-gray-400 bg-gray-800 rounded-lg p-4">None yet. Add one below.</p>
         ) : (
           <ol className="space-y-2">
-            {groups.map(({ base, dirs }, i) => {
-              const st = BY_ID.get(base);
+            {groups.map((g, i) => {
+              const members = g.bases.map((b) => BY_ID.get(b)).filter((x): x is Station => !!x);
               return (
-                <li key={base} className="bg-gray-800 rounded-lg p-3 flex items-center gap-3">
+                <li key={g.key} className="bg-gray-800 rounded-lg p-3 flex items-center gap-3">
                   <div className="flex flex-col">
                     <button
                       onClick={() => moveGroup(i, -1)}
@@ -275,22 +304,26 @@ function Editor({ saved, onSaved, onUnlink }: { saved: ClockConfig | null; onSav
                   </div>
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-semibold">{st?.name || base}</span>
-                      <span className="flex gap-1">
-                        {st?.lines.map((l) => <Bullet key={l} line={l} size="1.25rem" />)}
+                      <span className="font-semibold">{namesOf(members) || g.key}</span>
+                      <span className="flex gap-1 flex-wrap">
+                        {linesOf(members).map((l) => <Bullet key={l} line={l} size="1.25rem" />)}
                       </span>
                     </div>
+                    {g.key.startsWith("c") && <div className="text-xs text-gray-400 mt-0.5">All lines, shown as one station</div>}
                     <div className="flex flex-wrap gap-2 mt-2">
-                      {dirs.map((d) => (
-                        <button
-                          key={d}
-                          onClick={() => toggle(base + d)}
-                          className="text-sm bg-gray-700 hover:bg-gray-600 rounded-full pl-3 pr-2 py-1"
-                          aria-label={`Remove ${directionLabel(st, d) ?? d}`}
-                        >
-                          {directionLabel(st, d) ?? (d === "N" ? "Northbound" : "Southbound")} <span className="text-gray-400 ml-1">✕</span>
-                        </button>
-                      ))}
+                      {g.dirs.map((d) => {
+                        const label = directionsOf(members, d) ?? (d === "N" ? "Northbound" : "Southbound");
+                        return (
+                          <button
+                            key={d}
+                            onClick={() => setStops(g.ids[d], false)}
+                            className="text-sm bg-gray-700 hover:bg-gray-600 rounded-full pl-3 pr-2 py-1"
+                            aria-label={`Remove ${label}`}
+                          >
+                            {label} <span className="text-gray-400 ml-1">✕</span>
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
                 </li>
@@ -300,7 +333,7 @@ function Editor({ saved, onSaved, onUnlink }: { saved: ClockConfig | null; onSav
         )}
       </section>
 
-      <StationPicker selected={draft.stations} onToggle={toggle} />
+      <StationPicker selected={draft.stations} combine={draft.combine} onToggle={toggle} onSetStops={setStops} />
 
       {/* Bus stops */}
       <section className="mt-10 mb-8">
@@ -418,17 +451,68 @@ function Editor({ saved, onSaved, onUnlink }: { saved: ClockConfig | null; onSav
 // ---------------------------------------------------------------------------
 // Find stations by name and/or line
 
-function StationPicker({ selected, onToggle }: { selected: string[]; onToggle: (id: string) => void }) {
+function StationPicker({
+  selected,
+  combine,
+  onToggle,
+  onSetStops,
+}: {
+  selected: string[];
+  combine: string[];
+  onToggle: (id: string) => void;
+  onSetStops: (ids: string[], on: boolean, combine?: string) => void;
+}) {
   const [query, setQuery] = useState("");
   const [line, setLine] = useState<string | null>(null);
 
+  // Matching stations; stations of one complex come back together as one result.
   const results = useMemo(() => {
     const q = words(query);
     if (q.length === 0 && !line) return [];
-    return STATIONS.filter(
-      (s, i) => (!line || s.lines.includes(line)) && q.every((w) => SEARCH_INDEX[i].split(" ").some((x) => x.startsWith(w)))
-    );
+    const out: { key: string; stations: Station[]; complex?: string }[] = [];
+    const seen = new Set<string>();
+    STATIONS.forEach((s, i) => {
+      if (line && !s.lines.includes(line)) return;
+      if (!q.every((w) => SEARCH_INDEX[i].split(" ").some((x) => x.startsWith(w)))) return;
+      const members = complexOfStation(s.id) ? COMPLEX_MEMBERS.get(s.complex) : undefined;
+      const key = members ? `c${s.complex}` : s.id;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push(members ? { key, stations: members, complex: s.complex } : { key, stations: [s] });
+    });
+    return out;
   }, [query, line]);
+
+  // Two direction buttons for one station (or "All lines" of a complex).
+  function directionButtons(stations: Station[], complex?: string) {
+    return (
+      <div className="grid grid-cols-2 gap-2">
+        {(["N", "S"] as const).map((d) => {
+          const label = directionsOf(stations, d);
+          if (!label) {
+            return (
+              <div key={d} className="rounded-lg py-3 text-center text-sm text-gray-500 bg-gray-900/50">
+                Last stop
+              </div>
+            );
+          }
+          const ids = stations.filter((s) => directionLabel(s, d)).map((s) => s.id + d);
+          const on = ids.every((id) => selected.includes(id)) && (!complex || combine.includes(complex));
+          return (
+            <button
+              key={d}
+              onClick={() => (complex ? onSetStops(ids, !on, complex) : onToggle(ids[0]))}
+              aria-pressed={on}
+              className={`rounded-lg py-3 px-2 font-semibold ${on ? "bg-green-600 hover:bg-green-700" : "bg-gray-700 hover:bg-gray-600"}`}
+            >
+              {on ? "✓ " : ""}
+              {label}
+            </button>
+          );
+        })}
+      </div>
+    );
+  }
 
   return (
     <section>
@@ -456,39 +540,34 @@ function StationPicker({ selected, onToggle }: { selected: string[]; onToggle: (
       <div className="mt-4 space-y-2">
         {query === "" && !line && <p className="text-gray-500 text-sm">Type a station name or tap a line.</p>}
         {(query !== "" || line) && results.length === 0 && <p className="text-gray-400">No stations found.</p>}
-        {results.slice(0, MAX_RESULTS).map((s) => (
-          <div key={s.id} className="bg-gray-800 rounded-lg p-3">
+        {results.slice(0, MAX_RESULTS).map(({ key, stations, complex }) => (
+          <div key={key} className="bg-gray-800 rounded-lg p-3">
             <div className="flex items-center gap-2 flex-wrap mb-2">
-              <span className="font-semibold">{s.name}</span>
-              <span className="flex gap-1">
-                {s.lines.map((l) => <Bullet key={l} line={l} size="1.25rem" />)}
+              <span className="font-semibold">{namesOf(stations)}</span>
+              <span className="flex gap-1 flex-wrap">
+                {linesOf(stations).map((l) => <Bullet key={l} line={l} size="1.25rem" />)}
               </span>
-              <span className="text-xs text-gray-400 ml-auto">{s.borough}</span>
+              <span className="text-xs text-gray-400 ml-auto">{stations[0].borough}</span>
             </div>
-            <div className="grid grid-cols-2 gap-2">
-              {(["N", "S"] as const).map((d) => {
-                const label = directionLabel(s, d);
-                if (!label) {
-                  return (
-                    <div key={d} className="rounded-lg py-3 text-center text-sm text-gray-500 bg-gray-900/50">
-                      Last stop
+            {complex ? (
+              <>
+                <p className="text-sm text-gray-300 mb-1.5">All lines here, shown as one station</p>
+                {directionButtons(stations, complex)}
+                <p className="text-sm text-gray-400 mt-3 mb-1.5">Or just some lines:</p>
+                <div className="space-y-2">
+                  {stations.map((s) => (
+                    <div key={s.id} className="flex items-center gap-2">
+                      <span className="flex gap-0.5 w-24 flex-shrink-0 flex-wrap">
+                        {s.lines.map((l) => <Bullet key={l} line={l} size="1.25rem" />)}
+                      </span>
+                      <div className="flex-1">{directionButtons([s])}</div>
                     </div>
-                  );
-                }
-                const on = selected.includes(s.id + d);
-                return (
-                  <button
-                    key={d}
-                    onClick={() => onToggle(s.id + d)}
-                    aria-pressed={on}
-                    className={`rounded-lg py-3 px-2 font-semibold ${on ? "bg-green-600 hover:bg-green-700" : "bg-gray-700 hover:bg-gray-600"}`}
-                  >
-                    {on ? "✓ " : ""}
-                    {label}
-                  </button>
-                );
-              })}
-            </div>
+                  ))}
+                </div>
+              </>
+            ) : (
+              directionButtons(stations)
+            )}
           </div>
         ))}
         {results.length > MAX_RESULTS && (

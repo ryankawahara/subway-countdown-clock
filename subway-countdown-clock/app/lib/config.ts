@@ -1,4 +1,7 @@
 // The settings a clock gets from the server (set on /setup, read on /).
+import complexOf from "./complexes.json";
+
+const COMPLEX = complexOf as Record<string, string>;
 
 export type DisplayMode = "portrait" | "compact" | "normal";
 
@@ -8,6 +11,7 @@ export type BusStop = { id: string; name: string; toward: string };
 export type ClockConfig = {
   stations: string[]; // stop ids with direction, in display order, e.g. ["A40N", "A40S"]
   buses: BusStop[]; // shown after the stations, in this order
+  combine: string[]; // station complexes shown as one station with all their lines (MTA complex ids)
   displayMode: DisplayMode;
   zoom: number; // percent, 50-200
 };
@@ -18,7 +22,7 @@ export const DISPLAY_MODES: { id: DisplayMode; label: string; hint: string }[] =
   { id: "normal", label: "Normal", hint: "Big text, one column" },
 ];
 
-export const DEFAULT_CONFIG: ClockConfig = { stations: [], buses: [], displayMode: "portrait", zoom: 100 };
+export const DEFAULT_CONFIG: ClockConfig = { stations: [], buses: [], combine: [], displayMode: "portrait", zoom: 100 };
 
 const STOP_ID_RE = /^[A-Z0-9]{2,4}[NS]$/;
 const BUS_STOP_RE = /^\d{3,7}$/; // same as worker/bus.js
@@ -44,21 +48,48 @@ export function normalizeConfig(raw: unknown): ClockConfig {
     buses.push({ id, name: shortText(r.name) || `Stop ${id}`, toward: shortText(r.toward) });
     if (buses.length === MAX_BUS_STOPS) break;
   }
-  return { stations, buses, displayMode, zoom };
+  const combine = Array.isArray(c.combine)
+    ? [...new Set(c.combine.filter((x): x is string => typeof x === "string" && /^\d{1,4}$/.test(x)))]
+    : [];
+  return { stations, buses, combine, displayMode, zoom };
 }
 
-/** Groups ["A40N","A40S","231S"] into [{ base: "A40", dirs: ["N","S"] }, { base: "231", dirs: ["S"] }], keeping order. */
-export function groupStations(stations: string[]): { base: string; dirs: ("N" | "S")[] }[] {
-  const groups: { base: string; dirs: ("N" | "S")[] }[] = [];
+export type StationGroup = {
+  key: string; // the station id, or "c<complex id>" for a combined complex
+  bases: string[]; // station ids (without direction), in order
+  dirs: ("N" | "S")[]; // N before S
+  ids: { N: string[]; S: string[] }; // chosen stop ids per direction
+};
+
+/** The MTA complex a station belongs to, if it shares one with other stations. */
+export function complexOfStation(base: string): string | undefined {
+  return COMPLEX[base];
+}
+
+/**
+ * Groups ["A40N","A40S","231S"] into one entry per station, keeping order.
+ * Stations of a complex in `combine` share one entry (Times Sq with all its lines).
+ */
+export function groupStations(stations: string[], combine: string[] = []): StationGroup[] {
+  const groups: StationGroup[] = [];
   for (const id of stations) {
     const base = id.slice(0, -1);
     const dir = id.slice(-1) as "N" | "S";
-    let g = groups.find((x) => x.base === base);
-    if (!g) groups.push((g = { base, dirs: [] }));
+    const cx = COMPLEX[base];
+    const key = cx && combine.includes(cx) ? `c${cx}` : base;
+    let g = groups.find((x) => x.key === key);
+    if (!g) groups.push((g = { key, bases: [], dirs: [], ids: { N: [], S: [] } }));
+    if (!g.bases.includes(base)) g.bases.push(base);
     if (!g.dirs.includes(dir)) g.dirs.push(dir);
+    if (!g.ids[dir].includes(id)) g.ids[dir].push(id);
   }
   for (const g of groups) g.dirs.sort(); // N before S
   return groups;
+}
+
+/** The stop ids in group order (to save after reordering groups). */
+export function flattenGroups(groups: StationGroup[]): string[] {
+  return groups.flatMap((g) => g.bases.flatMap((b) => (["N", "S"] as const).filter((d) => g.ids[d].includes(b + d)).map((d) => b + d)));
 }
 
 /** Bus stops with the same name (the two sides of one street) grouped together, keeping order. */
