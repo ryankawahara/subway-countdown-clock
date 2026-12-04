@@ -16,6 +16,9 @@
 //  - only the feeds for lines that normally stop at the requested stations are
 //    downloaded (stationFeeds). A train rerouted onto another line's tracks
 //    whose own feed isn't fetched won't show. Unknown stations fetch every feed.
+//
+// Flag BUS ("on") adds bus arrivals to /api/mta (&buses=503472,...) from MTA
+// Bus Time; needs the MTA_BUS_API_KEY secret. See bus.js.
 
 import {
   decodeTripUpdates,
@@ -25,6 +28,7 @@ import {
   tripsForStopsLean,
 } from "./fast-decode.js";
 import { handlePairing } from "./pairing.js";
+import { getBusStops, BUS_STOP_RE, MAX_BUS_STOPS } from "./bus.js";
 // Lookup data from pages/api/*.json, regenerated with `npm run worker:data`.
 import { stopNames, directionsData, tripsData, destinationCodes, stationFeeds } from "./data.generated.js";
 
@@ -190,15 +194,23 @@ function feedsFor(stationIds) {
   return [...names];
 }
 
-async function handleMta(url, lowCpu) {
-  const stationIds = url.searchParams.get("stations")?.split(",").filter(Boolean);
-  if (!stationIds || stationIds.length === 0) {
+// GET /api/mta?stations=127N,127S&buses=503472,551557
+// Trains and buses come back in one call, so a clock with buses makes no
+// extra requests. `buses` is ignored unless the BUS flag is on.
+async function handleMta(url, env) {
+  const lowCpu = isOn(env.LOW_CPU);
+  const stationIds = url.searchParams.get("stations")?.split(",").filter(Boolean) ?? [];
+  const busIds = isOn(env.BUS) && env.MTA_BUS_API_KEY
+    ? [...new Set(url.searchParams.get("buses")?.split(",").filter((id) => BUS_STOP_RE.test(id)) ?? [])].slice(0, MAX_BUS_STOPS)
+    : [];
+  if (stationIds.length === 0 && busIds.length === 0) {
     return json({ error: "Missing stations parameter" }, 400);
   }
   const wanted = new Set(stationIds);
 
   try {
-    const feedNames = lowCpu ? feedsFor(stationIds) : Object.keys(TRIP_FEEDS);
+    const busesPromise = busIds.length > 0 ? getBusStops(busIds, env.MTA_BUS_API_KEY, cached) : null;
+    const feedNames = stationIds.length === 0 ? [] : lowCpu ? feedsFor(stationIds) : Object.keys(TRIP_FEEDS);
     const feeds = await Promise.all(feedNames.map((name) => getTripFeed(name, wanted, lowCpu)));
 
     const currentTime = Math.round(Date.now() / 1000);
@@ -253,7 +265,8 @@ async function handleMta(url, lowCpu) {
       if (!stations[id] && stopNames[id] && /[NS]$/.test(id)) stations[id] = emptyStation(id);
     }
 
-    return json({ stations });
+    const buses = busesPromise ? await busesPromise : undefined;
+    return json({ stations, buses });
   } catch (err) {
     console.error("MTA API Error:", String(err));
     return json({ error: "Failed to fetch MTA data" }, 500);
@@ -332,7 +345,7 @@ export default {
 
     switch (url.pathname) {
       case "/api/mta":
-        return handleMta(url, isOn(env.LOW_CPU));
+        return handleMta(url, env);
       case "/api/service-alerts":
         return handleServiceAlerts(url);
       case "/api/feed-test":

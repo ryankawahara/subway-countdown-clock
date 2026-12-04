@@ -20,10 +20,13 @@
       "migrations_dir": "migrations"
     }
   ],
-  // Feature flags. LOW_CPU: decode less and fetch only the feeds a request's
-  // stations need (see worker/index.js). Set to "off" to go back.
+  // Feature flags (see worker/index.js); set one to "off" to go back.
+  //   LOW_CPU: decode less and fetch only the feeds a request's stations need
+  //   BUS: bus arrivals in /api/mta (needs the MTA_BUS_API_KEY secret,
+  //        added in the dashboard under Settings > Variables and Secrets)
   "vars": {
-    "LOW_CPU": "on"
+    "LOW_CPU": "on",
+    "BUS": "on"
   },
   "observability": {
     "enabled": true
