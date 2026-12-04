@@ -8,10 +8,14 @@ export type DisplayMode = "portrait" | "compact" | "normal";
 /** A bus stop on the clock. Name and direction come from the stop list, so the clock can label it even with no buses due. */
 export type BusStop = { id: string; name: string; toward: string };
 
+/** Where to get the weather for (the clock asks Open-Meteo directly). */
+export type Weather = { lat: number; lon: number; label: string };
+
 export type ClockConfig = {
   stations: string[]; // stop ids with direction, in display order, e.g. ["A40N", "A40S"]
   buses: BusStop[]; // shown after the stations, in this order
   combine: string[]; // station complexes shown as one station with all their lines (MTA complex ids)
+  weather: Weather | null; // shown next to the time; null = off
   displayMode: DisplayMode;
   zoom: number; // percent, 50-200
 };
@@ -22,7 +26,7 @@ export const DISPLAY_MODES: { id: DisplayMode; label: string; hint: string }[] =
   { id: "normal", label: "Normal", hint: "Big text, one column" },
 ];
 
-export const DEFAULT_CONFIG: ClockConfig = { stations: [], buses: [], combine: [], displayMode: "portrait", zoom: 100 };
+export const DEFAULT_CONFIG: ClockConfig = { stations: [], buses: [], combine: [], weather: null, displayMode: "portrait", zoom: 100 };
 
 const STOP_ID_RE = /^[A-Z0-9]{2,4}[NS]$/;
 const BUS_STOP_RE = /^\d{3,7}$/; // same as worker/bus.js
@@ -51,7 +55,12 @@ export function normalizeConfig(raw: unknown): ClockConfig {
   const combine = Array.isArray(c.combine)
     ? [...new Set(c.combine.filter((x): x is string => typeof x === "string" && /^\d{1,4}$/.test(x)))]
     : [];
-  return { stations, buses, combine, displayMode, zoom };
+  let weather: Weather | null = null;
+  const w = c.weather as Record<string, unknown> | null | undefined;
+  if (w && typeof w === "object" && typeof w.lat === "number" && typeof w.lon === "number" && Math.abs(w.lat) <= 90 && Math.abs(w.lon) <= 180) {
+    weather = { lat: Math.round(w.lat * 1e3) / 1e3, lon: Math.round(w.lon * 1e3) / 1e3, label: shortText(w.label) || "Here" };
+  }
+  return { stations, buses, combine, weather, displayMode, zoom };
 }
 
 export type StationGroup = {

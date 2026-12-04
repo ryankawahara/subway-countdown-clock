@@ -1,5 +1,5 @@
 // Writes app/lib/stations.json, the station list the /setup page searches:
-//   [{ id, name, borough, lines: ["A","C"], north: "Uptown", south: "Downtown", complex }, ...]
+//   [{ id, name, borough, lines: ["A","C"], north: "Uptown", south: "Downtown", complex, lat, lon }, ...]
 // complex: the MTA's station complex id, shared by stations you can transfer
 // between inside (Times Sq: 1/2/3, N/Q/R/W, 7, S and the A/C/E at Port Authority).
 //
@@ -39,6 +39,7 @@ const col = (name) => {
 };
 const c = {
   id: col("gtfs_stop_id"), name: col("stop_name"), borough: col("borough"), complex: col("complex_id"),
+  lat: col("gtfs_latitude"), lon: col("gtfs_longitude"),
   routes: col("daytime_routes"), north: col("north_direction_label"), south: col("south_direction_label"),
 };
 
@@ -52,6 +53,8 @@ const stations = rows
     north: r[c.north] || "",
     south: r[c.south] || "",
     complex: r[c.complex],
+    lat: Math.round(Number(r[c.lat]) * 1e4) / 1e4, // for weather; ~10 m is plenty
+    lon: Math.round(Number(r[c.lon]) * 1e4) / 1e4,
   }))
   .sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }) || a.id.localeCompare(b.id));
 

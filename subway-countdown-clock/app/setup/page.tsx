@@ -18,7 +18,17 @@ import {
   normalizeConfig,
 } from "../lib/config";
 
-type Station = { id: string; name: string; borough: string; lines: string[]; north: string; south: string; complex: string };
+type Station = {
+  id: string;
+  name: string;
+  borough: string;
+  lines: string[];
+  north: string;
+  south: string;
+  complex: string;
+  lat: number;
+  lon: number;
+};
 const STATIONS = stationList as Station[];
 const BY_ID = new Map(STATIONS.map((s) => [s.id, s]));
 // Complexes with more than one station: complex id -> its stations.
@@ -204,7 +214,12 @@ function Editor({ saved, onSaved, onUnlink }: { saved: ClockConfig | null; onSav
   const groups = groupStations(draft.stations, draft.combine);
   // Changes are functions of the latest draft, so quick taps don't undo each other.
   const update = (change: (d: ClockConfig) => Partial<ClockConfig>) => {
-    setDraft((d) => ({ ...d, ...change(d) }));
+    setDraft((d) => {
+      const next = { ...d, ...change(d) };
+      // Weather follows the first station.
+      if (next.weather) next.weather = weatherPlace(next.stations);
+      return next;
+    });
     setStatus(null);
   };
 
@@ -418,6 +433,12 @@ function Editor({ saved, onSaved, onUnlink }: { saved: ClockConfig | null; onSav
           </button>
         )}
       </section>
+
+      <WeatherSettings
+        on={draft.weather !== null}
+        place={weatherPlace(draft.stations).label}
+        onChange={(on) => update((d) => ({ weather: on ? weatherPlace(d.stations) : null }))}
+      />
 
       <section className="mt-12 border-t border-gray-800 pt-6 text-sm text-gray-400">
         <p className="mb-3">To change a different clock, or if this browser shouldn&apos;t control this one any more:</p>
@@ -715,6 +736,41 @@ function BusPicker({ selected, onToggle }: { selected: BusStop[]; onToggle: (sto
             Showing {MAX_RESULTS} of {results.length}. Keep typing to narrow it down.
           </p>
         )}
+      </div>
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Weather next to the time, for the first station on the clock
+
+const NYC = { lat: 40.7128, lon: -74.006, label: "New York City" };
+
+/** Where the weather is for: the first station (City Hall area if there's none). */
+function weatherPlace(stations: string[]) {
+  const first = BY_ID.get(stations[0]?.slice(0, -1) ?? "");
+  // Rounded like normalizeConfig, so an unchanged place doesn't look like an unsaved change.
+  const r = (x: number) => Math.round(x * 1e3) / 1e3;
+  return first ? { lat: r(first.lat), lon: r(first.lon), label: first.name } : { ...NYC, lat: r(NYC.lat), lon: r(NYC.lon) };
+}
+
+function WeatherSettings({ on, place, onChange }: { on: boolean; place: string; onChange: (on: boolean) => void }) {
+  return (
+    <section className="mt-10">
+      <h2 className="text-lg font-semibold mb-1">Weather</h2>
+      <p className="text-sm text-gray-400 mb-3">
+        Temperature, today&apos;s high and low, and the chance of rain, next to the time. For {place}.
+      </p>
+      <div className="grid grid-cols-2 gap-2">
+        {[false, true].map((value) => (
+          <button
+            key={String(value)}
+            onClick={() => onChange(value)}
+            className={`rounded-lg p-3 font-semibold ${on === value ? "bg-blue-600" : "bg-gray-800 hover:bg-gray-700"}`}
+          >
+            {value ? "On" : "Off"}
+          </button>
+        ))}
       </div>
     </section>
   );

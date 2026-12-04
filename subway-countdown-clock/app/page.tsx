@@ -9,7 +9,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Bullet, BusBadge, alertLines } from "./lib/lines";
-import { type ClockConfig, type StationGroup, groupBuses, groupStations, normalizeConfig } from "./lib/config";
+import { type ClockConfig, type StationGroup, type Weather, groupBuses, groupStations, normalizeConfig } from "./lib/config";
 
 /** Bus Time's distance text, short enough for a row: "2 stops away" -> "2 stops". */
 function shortDistance(distance: string | null) {
@@ -602,8 +602,9 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
 
       {(displayMode === "compact" || displayMode === "portrait") && (
         <div className="px-3 pt-2 flex-shrink-0">
-          <div className="flex items-center justify-between mb-1">
-            <h1 className="text-lg font-bold">{timeString}</h1>
+          <div className="flex items-center justify-between gap-3 mb-1">
+            <h1 className="text-lg font-bold flex-shrink-0">{timeString}</h1>
+            <WeatherLine weather={config.weather} />
           </div>
           {displayMode === "compact" && (
             <div className="space-y-1">
@@ -616,7 +617,12 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
 
       <div className={displayMode === "normal" ? "flex flex-1 items-center justify-center overflow-y-auto" : "flex-1 flex flex-col min-h-0"}>
         <main className={`flex flex-col flex-1 min-h-0 ${displayMode === "normal" ? "px-16 max-w-3xl w-full justify-center" : "px-3 w-full"}`}>
-          {displayMode === "normal" && <h1 className="text-2xl font-bold">{timeString}</h1>}
+          {displayMode === "normal" && (
+            <div className="flex items-baseline justify-between gap-4">
+              <h1 className="text-2xl font-bold">{timeString}</h1>
+              <WeatherLine weather={config.weather} />
+            </div>
+          )}
           <div className={displayMode === "normal" ? "mt-4" : "flex-1 flex flex-col min-h-0"}>
             {groupCount === 0 ? (
               <div className="flex-1 flex flex-col items-center justify-center text-center gap-4 py-8">
@@ -930,6 +936,77 @@ function FitText({ text, maxRatio = 0.6, minPx = 9 }: { text: string; maxRatio?:
     <div ref={box} className="relative flex-1 min-w-0 self-stretch overflow-hidden">
       <span ref={inner} className="absolute inset-x-0 top-1/2 -translate-y-1/2 block leading-tight">
         {text}
+      </span>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Weather: fetched by the clock itself from Open-Meteo (free, no key), so it
+// costs the Worker nothing.
+
+const WEATHER_EVERY_MS = 15 * 60 * 1000;
+
+type WeatherNow = { temp: number; code: number; high: number; low: number; rain: number };
+
+/** WMO weather code -> a word or two (text, not emoji: the Pi may lack an emoji font). */
+function weatherWords(code: number) {
+  if (code === 0) return "Clear";
+  if (code === 1) return "Mostly clear";
+  if (code === 2) return "Partly cloudy";
+  if (code === 3) return "Cloudy";
+  if (code === 45 || code === 48) return "Fog";
+  if (code >= 51 && code <= 57) return "Drizzle";
+  if (code >= 61 && code <= 67) return "Rain";
+  if (code >= 71 && code <= 77) return "Snow";
+  if (code >= 80 && code <= 82) return "Showers";
+  if (code === 85 || code === 86) return "Snow showers";
+  if (code >= 95) return "Thunderstorms";
+  return "";
+}
+
+function WeatherLine({ weather }: { weather: Weather | null }) {
+  const [now, setNow] = useState<WeatherNow | null>(null);
+  const lat = weather?.lat;
+  const lon = weather?.lon;
+
+  useEffect(() => {
+    if (lat === undefined || lon === undefined) return;
+    let stopped = false;
+    async function load() {
+      try {
+        const url =
+          `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
+          "&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max" +
+          "&temperature_unit=fahrenheit&timezone=America%2FNew_York&forecast_days=1";
+        const d = await (await fetch(url)).json();
+        if (stopped || !d.current) return;
+        setNow({
+          temp: Math.round(d.current.temperature_2m),
+          code: d.current.weather_code,
+          high: Math.round(d.daily.temperature_2m_max[0]),
+          low: Math.round(d.daily.temperature_2m_min[0]),
+          rain: d.daily.precipitation_probability_max[0] ?? 0,
+        });
+      } catch {
+        // keep the last weather; try again next time
+      }
+    }
+    load();
+    const id = setInterval(load, WEATHER_EVERY_MS);
+    return () => {
+      stopped = true;
+      clearInterval(id);
+    };
+  }, [lat, lon]);
+
+  if (!weather || !now) return null;
+  return (
+    <div className="flex items-baseline gap-2 min-w-0 whitespace-nowrap overflow-hidden" title={`Weather for ${weather.label}`}>
+      <span className="text-lg font-bold">{now.temp}°</span>
+      <span className="truncate">{weatherWords(now.code)}</span>
+      <span className="text-gray-400 text-sm">
+        H {now.high}° L {now.low}°{now.rain >= 30 ? ` · ${now.rain}% rain` : ""}
       </span>
     </div>
   );
