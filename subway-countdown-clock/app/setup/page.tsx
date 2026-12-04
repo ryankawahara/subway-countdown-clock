@@ -7,13 +7,16 @@ import { useEffect, useMemo, useState } from "react";
 import stationList from "../lib/stations.json";
 import { Bullet, BusBadge } from "../lib/lines";
 import {
+  type BikeDock,
   type BusStop,
   type ClockConfig,
   DEFAULT_CONFIG,
   DISPLAY_MODES,
+  MAX_BIKE_DOCKS,
   MAX_BUS_STOPS,
   complexOfStation,
   flattenGroups,
+  groupBuses,
   groupStations,
   normalizeConfig,
 } from "../lib/config";
@@ -218,6 +221,8 @@ function Editor({ saved, onSaved, onUnlink }: { saved: ClockConfig | null; onSav
       const next = { ...d, ...change(d) };
       // Weather follows the first station.
       if (next.weather) next.weather = weatherPlace(next.stations);
+      // Citi Bike docks follow the closest station or bus stop, unless placed by hand.
+      next.bikes = placeBikes(next);
       return next;
     });
     setStatus(null);
@@ -256,6 +261,21 @@ function Editor({ saved, onSaved, onUnlink }: { saved: ClockConfig | null; onSav
       [b[index], b[j]] = [b[j], b[index]];
       return { buses: b };
     });
+  }
+
+  function toggleBike(dock: BikeDock) {
+    update((d) => ({
+      bikes: d.bikes.some((b) => b.id === dock.id)
+        ? d.bikes.filter((b) => b.id !== dock.id)
+        : d.bikes.length < MAX_BIKE_DOCKS
+          ? [...d.bikes, dock]
+          : d.bikes,
+    }));
+  }
+
+  /** Where a dock shows: "" = with the closest, else a spot key. */
+  function setBikeSpot(id: string, spot: string) {
+    update((d) => ({ bikes: d.bikes.map((b) => (b.id === id ? { ...b, near: spot || null, pinned: spot !== "" } : b)) }));
   }
 
   function moveGroup(index: number, by: -1 | 1) {
@@ -389,6 +409,51 @@ function Editor({ saved, onSaved, onUnlink }: { saved: ClockConfig | null; onSav
       </section>
 
       <BusPicker selected={draft.buses} onToggle={toggleBus} />
+
+      {/* Citi Bike */}
+      <section className="mt-10 mb-8">
+        <h2 className="text-lg font-semibold mb-1">Citi Bike docks</h2>
+        <p className="text-sm text-gray-400 mb-3">
+          Bikes, e-bikes and open docks, shown as a tag next to a station&apos;s name: the closest one unless you choose.
+        </p>
+        {draft.bikes.length === 0 ? (
+          <p className="text-gray-400 bg-gray-800 rounded-lg p-4">None. Add one below if you like.</p>
+        ) : (
+          <ol className="space-y-2">
+            {draft.bikes.map((b) => {
+              const spots = spotsOf(draft);
+              const autoLabel = spots.find((x) => x.key === nearestSpot(b, spots))?.label;
+              return (
+                <li key={b.id} className="bg-gray-800 rounded-lg p-3 flex items-center gap-3">
+                  <div className="flex-1 min-w-0">
+                    <div className="font-semibold">{b.name}</div>
+                    <label className="flex items-center gap-2 mt-1.5 text-sm text-gray-400">
+                      Show with
+                      <select
+                        value={b.pinned && b.near ? b.near : ""}
+                        onChange={(e) => setBikeSpot(b.id, e.target.value)}
+                        className="flex-1 min-w-0 bg-gray-700 text-white rounded-lg px-2 py-1.5"
+                      >
+                        <option value="">{autoLabel ? `Closest: ${autoLabel}` : "Closest (under the time for now)"}</option>
+                        {spots.map((x) => (
+                          <option key={x.key} value={x.key}>
+                            {x.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  <button onClick={() => toggleBike(b)} aria-label={`Remove ${b.name}`} className="text-gray-400 hover:text-white px-2 text-xl">
+                    ✕
+                  </button>
+                </li>
+              );
+            })}
+          </ol>
+        )}
+      </section>
+
+      <BikePicker selected={draft.bikes} spots={spotsOf(draft)} onToggle={toggleBike} />
 
       {/* Display settings */}
       <section className="mt-10">
@@ -721,7 +786,7 @@ function BusPicker({ selected, onToggle }: { selected: BusStop[]; onToggle: (sto
               </div>
               {firstToward && <p className="text-sm text-gray-300 mt-1">Toward {firstToward}</p>}
               <button
-                onClick={() => onToggle({ id, name, toward: firstToward })}
+                onClick={() => onToggle({ id, name, toward: firstToward, lat: row[2], lon: row[3] })}
                 disabled={!on && full}
                 aria-pressed={on}
                 className={`w-full mt-2 rounded-lg py-2.5 font-semibold disabled:opacity-40 ${on ? "bg-green-600 hover:bg-green-700" : "bg-gray-700 hover:bg-gray-600"}`}
@@ -731,6 +796,188 @@ function BusPicker({ selected, onToggle }: { selected: BusStop[]; onToggle: (sto
             </div>
           );
         })}
+        {results.length > MAX_RESULTS && (
+          <p className="text-gray-400 text-sm">
+            Showing {MAX_RESULTS} of {results.length}. Keep typing to narrow it down.
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Citi Bike docks
+
+/** A station or bus stop heading on the clock that a dock's tag can sit in. */
+type Spot = { key: string; label: string; lat?: number; lon?: number };
+
+/** Every heading on the clock, in order: station groups, then bus stops by name. */
+function spotsOf(c: ClockConfig): Spot[] {
+  const spots: Spot[] = groupStations(c.stations, c.combine).map((g) => {
+    const members = g.bases.map((b) => BY_ID.get(b)).filter((x): x is Station => !!x);
+    const at = members.length ? members : undefined;
+    return {
+      key: g.key,
+      label: namesOf(members) || g.key,
+      lat: at && at.reduce((t, s) => t + s.lat, 0) / at.length,
+      lon: at && at.reduce((t, s) => t + s.lon, 0) / at.length,
+    };
+  });
+  for (const { name, stops } of groupBuses(c.buses)) {
+    const at = stops.find((s) => s.lat !== undefined && s.lon !== undefined);
+    spots.push({ key: `bus:${name}`, label: `${name} (bus)`, lat: at?.lat, lon: at?.lon });
+  }
+  return spots;
+}
+
+/** The key of the heading closest to a dock, or null if none has a location. */
+function nearestSpot(dock: { lat: number; lon: number }, spots: Spot[]): string | null {
+  let best: string | null = null;
+  let bestFeet = Infinity;
+  for (const s of spots) {
+    if (s.lat === undefined || s.lon === undefined) continue;
+    const feet = feetBetween(dock.lat, dock.lon, s.lat, s.lon);
+    if (feet < bestFeet) [best, bestFeet] = [s.key, feet];
+  }
+  return best;
+}
+
+/** Each dock's heading: its own choice while that heading is still on the clock, else the closest. */
+function placeBikes(c: ClockConfig): BikeDock[] {
+  const spots = spotsOf(c);
+  return c.bikes.map((b) =>
+    b.pinned && b.near && spots.some((s) => s.key === b.near) ? b : { ...b, pinned: false, near: nearestSpot(b, spots) }
+  );
+}
+
+// station_information.json fields used here (GBFS)
+type BikeInfo = { station_id: string; name: string; lat: number; lon: number; capacity: number };
+const BIKE_INFO_URL = "https://gbfs.lyft.com/gbfs/2.3/bkn/en/station_information.json";
+
+function BikePicker({ selected, spots, onToggle }: { selected: BikeDock[]; spots: Spot[]; onToggle: (dock: BikeDock) => void }) {
+  const [docks, setDocks] = useState<BikeInfo[] | null>(null);
+  const [loadError, setLoadError] = useState(false);
+  const [query, setQuery] = useState("");
+  const [near, setNear] = useState<{ lat: number; lon: number } | null>(null);
+  const [nearStatus, setNearStatus] = useState("");
+  const [open, setOpen] = useState(false); // the list (~800 KB) loads only when asked for
+
+  const load = () => {
+    setOpen(true);
+    if (docks || loadError) return;
+    fetch(BIKE_INFO_URL)
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+      .then((data: { data: { stations: BikeInfo[] } }) => setDocks(data.data.stations.filter((d) => d.capacity > 0)))
+      .catch(() => setLoadError(true));
+  };
+
+  const index = useMemo(() => docks?.map((d) => words(d.name)) ?? [], [docks]);
+
+  // Places to measure from: your location, else the stations and bus stops on the clock.
+  const from = useMemo(
+    () => (near ? [near] : spots.filter((s) => s.lat !== undefined && s.lon !== undefined).map((s) => ({ lat: s.lat!, lon: s.lon! }))),
+    [near, spots]
+  );
+
+  const results = useMemo(() => {
+    if (!docks) return [];
+    const q = words(query);
+    const feetTo = (d: BikeInfo) => (from.length ? Math.min(...from.map((p) => feetBetween(p.lat, p.lon, d.lat, d.lon))) : undefined);
+    if (q.length === 0) {
+      if (!from.length) return [];
+      return docks
+        .map((d) => ({ d, feet: feetTo(d) }))
+        .sort((a, b) => (a.feet ?? 0) - (b.feet ?? 0))
+        .slice(0, 15);
+    }
+    const found = docks.filter((_, i) => q.every((w) => index[i].some((x) => x.startsWith(w)))).map((d) => ({ d, feet: feetTo(d) }));
+    found.sort((a, b) => (a.feet ?? 0) - (b.feet ?? 0));
+    return found;
+  }, [docks, index, query, from]);
+
+  function findNearby() {
+    load();
+    if (!navigator.geolocation) {
+      setNearStatus("This browser can't share its location.");
+      return;
+    }
+    setNearStatus("Finding your location…");
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setNear({ lat: pos.coords.latitude, lon: pos.coords.longitude });
+        setNearStatus("");
+      },
+      () => setNearStatus("Couldn't get your location. Search by name instead."),
+      { enableHighAccuracy: true, timeout: 15000 }
+    );
+  }
+
+  const full = selected.length >= MAX_BIKE_DOCKS;
+
+  return (
+    <section>
+      <h2 className="text-lg font-semibold mb-3">Add a Citi Bike dock</h2>
+      <input
+        type="search"
+        value={query}
+        onFocus={load}
+        onChange={(e) => setQuery(e.target.value)}
+        placeholder="Dock name, e.g. Broadway & W 41"
+        className="w-full bg-black border-2 border-gray-700 focus:border-blue-500 outline-none rounded-lg px-4 py-3 text-lg"
+      />
+      <div className="flex items-center gap-3 mt-3 flex-wrap">
+        {spots.length > 0 && !near && (
+          <button onClick={load} className="bg-gray-800 hover:bg-gray-700 rounded-lg px-4 py-2">
+            Docks near my stations
+          </button>
+        )}
+        <button onClick={findNearby} className="bg-gray-800 hover:bg-gray-700 rounded-lg px-4 py-2">
+          📍 {near ? "Nearest to me first" : "Docks near me"}
+        </button>
+        {near && (
+          <button onClick={() => setNear(null)} className="text-sm text-gray-400">
+            Clear
+          </button>
+        )}
+        <span className="text-sm text-gray-400">{nearStatus}</span>
+      </div>
+
+      <div className="mt-4 space-y-2">
+        {loadError && <p className="text-red-400">Couldn&apos;t load the Citi Bike dock list. Check your connection and try again.</p>}
+        {open && !docks && !loadError && <p className="text-gray-400">Loading Citi Bike docks…</p>}
+        {docks && query !== "" && results.length === 0 && <p className="text-gray-400">No docks found.</p>}
+        {open &&
+          results.slice(0, MAX_RESULTS).map(({ d, feet }) => {
+            const on = selected.some((b) => b.id === d.station_id);
+            return (
+              <div key={d.station_id} className="bg-gray-800 rounded-lg p-3">
+                <div className="flex items-center gap-2">
+                  <span className="font-semibold">{d.name}</span>
+                  <span className="text-xs text-gray-400 ml-auto whitespace-nowrap">
+                    {feet !== undefined ? howFar(feet) : ""} · {d.capacity} docks
+                  </span>
+                </div>
+                <button
+                  onClick={() =>
+                    onToggle({
+                      id: d.station_id,
+                      name: d.name,
+                      lat: Math.round(d.lat * 1e5) / 1e5,
+                      lon: Math.round(d.lon * 1e5) / 1e5,
+                      near: null,
+                      pinned: false,
+                    })
+                  }
+                  disabled={!on && full}
+                  aria-pressed={on}
+                  className={`w-full mt-2 rounded-lg py-2.5 font-semibold disabled:opacity-40 ${on ? "bg-green-600 hover:bg-green-700" : "bg-gray-700 hover:bg-gray-600"}`}
+                >
+                  {on ? "✓ On the clock" : full ? `Up to ${MAX_BIKE_DOCKS} docks` : "Add to clock"}
+                </button>
+              </div>
+            );
+          })}
         {results.length > MAX_RESULTS && (
           <p className="text-gray-400 text-sm">
             Showing {MAX_RESULTS} of {results.length}. Keep typing to narrow it down.

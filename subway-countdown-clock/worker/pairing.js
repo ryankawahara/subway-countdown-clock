@@ -16,7 +16,7 @@
 const CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"; // no 0/O, 1/I/L
 const CODE_LENGTH = 4;
 const CODE_TTL_MS = 10 * 60 * 1000;
-const MAX_CONFIG_BYTES = 4096;
+const MAX_CONFIG_BYTES = 8192; // stations, bus stops and Citi Bike docks fit well under this
 
 const DEVICE_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
 

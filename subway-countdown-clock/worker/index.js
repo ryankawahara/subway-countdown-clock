@@ -19,6 +19,9 @@
 //
 // Flag BUS ("on") adds bus arrivals to /api/mta (&buses=503472,...) from MTA
 // Bus Time; needs the MTA_BUS_API_KEY secret. See bus.js.
+//
+// Flag BIKES ("on") adds Citi Bike dock counts to /api/mta (&bikes=<dock ids>).
+// See bikes.js.
 
 import {
   decodeTripUpdates,
@@ -29,6 +32,7 @@ import {
 } from "./fast-decode.js";
 import { handlePairing } from "./pairing.js";
 import { getBusStops, BUS_STOP_RE, MAX_BUS_STOPS } from "./bus.js";
+import { getBikeDocks, BIKE_DOCK_RE, MAX_BIKE_DOCKS } from "./bikes.js";
 // Lookup data from pages/api/*.json, regenerated with `npm run worker:data`.
 import {
   stopNames,
@@ -228,13 +232,17 @@ async function handleMta(url, env) {
   const busIds = isOn(env.BUS) && env.MTA_BUS_API_KEY
     ? [...new Set(url.searchParams.get("buses")?.split(",").filter((id) => BUS_STOP_RE.test(id)) ?? [])].slice(0, MAX_BUS_STOPS)
     : [];
-  if (stationIds.length === 0 && busIds.length === 0) {
+  const bikeIds = isOn(env.BIKES)
+    ? [...new Set(url.searchParams.get("bikes")?.split(",").filter((id) => BIKE_DOCK_RE.test(id)) ?? [])].slice(0, MAX_BIKE_DOCKS)
+    : [];
+  if (stationIds.length === 0 && busIds.length === 0 && bikeIds.length === 0) {
     return json({ error: "Missing stations parameter" }, 400);
   }
   const wanted = new Set(stationIds);
 
   try {
     const busesPromise = busIds.length > 0 ? getBusStops(busIds, env.MTA_BUS_API_KEY, cached) : null;
+    const bikesPromise = bikeIds.length > 0 ? getBikeDocks(bikeIds, cached) : null;
     const feedNames = stationIds.length === 0 ? [] : lowCpu ? feedsFor(stationIds) : Object.keys(TRIP_FEEDS);
     const feeds = await Promise.all(feedNames.map((name) => getTripFeed(name, wanted, lowCpu)));
 
@@ -285,7 +293,8 @@ async function handleMta(url, env) {
     }
 
     const buses = busesPromise ? await busesPromise : undefined;
-    return json({ stations, buses });
+    const bikes = bikesPromise ? await bikesPromise : undefined;
+    return json({ stations, buses, bikes });
   } catch (err) {
     console.error("MTA API Error:", String(err));
     return json({ error: "Failed to fetch MTA data" }, 500);

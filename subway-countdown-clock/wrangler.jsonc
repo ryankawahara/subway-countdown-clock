@@ -24,9 +24,11 @@
   //   LOW_CPU: decode less and fetch only the feeds a request's stations need
   //   BUS: bus arrivals in /api/mta (needs the MTA_BUS_API_KEY secret,
   //        added in the dashboard under Settings > Variables and Secrets)
+  //   BIKES: Citi Bike dock counts in /api/mta
   "vars": {
     "LOW_CPU": "on",
-    "BUS": "on"
+    "BUS": "on",
+    "BIKES": "on"
   },
   "observability": {
     "enabled": true

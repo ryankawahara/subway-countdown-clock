@@ -9,7 +9,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Bullet, BusBadge, alertLines } from "./lib/lines";
-import { type ClockConfig, type StationGroup, type Weather, groupBuses, groupStations, normalizeConfig } from "./lib/config";
+import { type BikeDock, type ClockConfig, type StationGroup, type Weather, groupBuses, groupStations, normalizeConfig } from "./lib/config";
 
 /** Bus Time's distance text, short enough for a row: "2 stops away" -> "2 stops". */
 function shortDistance(distance: string | null) {
@@ -40,7 +40,9 @@ type BusArrival = {
   distance: string | null; // e.g. "2 stops away", "approaching"
 };
 type BusStopData = { name: string | null; ok: boolean; buses: BusArrival[] };
-type MtaData = { stations: Record<string, StationData>; buses?: Record<string, BusStopData> };
+/** A Citi Bike dock's counts from /api/mta; null if the feed doesn't have it. */
+type BikeCounts = { classic: number; ebikes: number; docks: number; renting: boolean; returning: boolean };
+type MtaData = { stations: Record<string, StationData>; buses?: Record<string, BusStopData>; bikes?: Record<string, BikeCounts | null> };
 type ServiceAlert = {
   id: string;
   headerText: string;
@@ -387,6 +389,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
 
   const stationsKey = config.stations.join(",");
   const busKey = config.buses.map((b) => b.id).join(",");
+  const bikeKey = config.bikes.map((b) => b.id).join(",");
   const groups = groupStations(config.stations, config.combine);
 
   // ⚙️ button: shown for a few seconds at start and after each tap.
@@ -413,10 +416,12 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
   // Trains, every 30 seconds
   useEffect(() => {
     setMtaData(null);
-    if (!stationsKey && !busKey) return;
+    if (!stationsKey && !busKey && !bikeKey) return;
     async function fetchMTA() {
       try {
-        const response = await fetch(`/api/mta?stations=${stationsKey}${busKey ? `&buses=${busKey}` : ""}`);
+        const response = await fetch(
+          `/api/mta?stations=${stationsKey}${busKey ? `&buses=${busKey}` : ""}${bikeKey ? `&bikes=${encodeURIComponent(bikeKey)}` : ""}`
+        );
         if (!response.ok) throw new Error(`mta ${response.status}`);
         setMtaData(await response.json());
       } catch (error) {
@@ -426,7 +431,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
     fetchMTA();
     const interval = setInterval(fetchMTA, 30 * 1000);
     return () => clearInterval(interval);
-  }, [stationsKey, busKey]);
+  }, [stationsKey, busKey, bikeKey]);
 
   // Service alerts for the lines actually serving these stations, every 5 minutes
   const linesKey = mtaData
@@ -546,6 +551,14 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
 
   const zoom = config.zoom / 100;
 
+  // Citi Bike tags: each in its station's or bus stop's heading; docks whose
+  // heading isn't on the clock (or every dock, in normal mode) go by the time.
+  const headingKeys = new Set([...groups.map((g) => g.key), ...busGroups.map((b) => `bus:${b.name}`)]);
+  const bikesAt = (key: string) => (displayMode === "normal" ? [] : config.bikes.filter((b) => b.near === key));
+  const looseBikes = config.bikes.filter((b) => displayMode === "normal" || !b.near || !headingKeys.has(b.near));
+  const bikeTags = (docks: BikeDock[], size: string) =>
+    docks.map((b) => <BikeTag key={b.id} name={b.name} counts={mtaData?.bikes?.[b.id]} size={size} />);
+
   // Portrait sizing: big minutes shrink when needed so every row fits the
   // screen: ~88vh to share once the time is shown, ~6vh per station or bus
   // stop heading, ~5vh per alert bar, ~1.5vh padding per row.
@@ -606,6 +619,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
             <h1 className="text-lg font-bold flex-shrink-0">{timeString}</h1>
             <WeatherLine weather={config.weather} />
           </div>
+          {looseBikes.length > 0 && <div className="flex flex-wrap gap-1.5 mb-1">{bikeTags(looseBikes, subFont)}</div>}
           {displayMode === "compact" && (
             <div className="space-y-1">
               <AlertTicker alerts={activeAlerts} visibleLines={visibleLines} onOpen={setExpandedAlert} />
@@ -623,6 +637,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
               <WeatherLine weather={config.weather} />
             </div>
           )}
+          {displayMode === "normal" && looseBikes.length > 0 && <div className="flex flex-wrap gap-2 mt-2">{bikeTags(looseBikes, "1.125rem")}</div>}
           <div className={displayMode === "normal" ? "mt-4" : "flex-1 flex flex-col min-h-0"}>
             {groupCount === 0 ? (
               <div className="flex-1 flex flex-col items-center justify-center text-center gap-4 py-8">
@@ -642,9 +657,10 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
                   const here = stationAlerts.get(key);
                   return (
                     <div key={key} className="flex-1 flex flex-col min-w-0">
-                      <h2 className="font-bold truncate" style={{ fontSize: headingFont }}>
-                        {groupName(g)}
-                      </h2>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <FitTitle text={groupName(g)} font={headingFont} />
+                        {bikeTags(bikesAt(key), subFont)}
+                      </div>
                       {here && here.alerts.length > 0 && (
                         <AlertTicker alerts={here.alerts} visibleLines={here.lines} onOpen={setExpandedAlert} small />
                       )}
@@ -684,9 +700,10 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
                 })}
                 {busGroups.map(({ name, stops }) => (
                   <div key={`bus-${stops[0].id}`} className="flex-1 flex flex-col">
-                    <h2 className="font-bold" style={{ fontSize: headingFont }}>
-                      {name}
-                    </h2>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <FitTitle text={name} font={headingFont} />
+                      {bikeTags(bikesAt(`bus:${name}`), subFont)}
+                    </div>
                     <div className={`grid ${stops.length > 1 ? "grid-cols-2" : "grid-cols-1"} gap-2 flex-1`}>
                       {stops.map((stop) => {
                         const data = mtaData.buses?.[stop.id];
@@ -733,7 +750,10 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
               <div className="grid grid-cols-2 gap-3">
                 {groups.map((g) => (
                   <div key={g.key} className="text-xs">
-                    <h2 className="text-sm font-semibold mb-1">{groupName(g)}</h2>
+                    <div className="flex items-center gap-1 mb-1 min-w-0">
+                      <FitTitle text={groupName(g)} font="0.875rem" className="font-semibold" />
+                      {bikeTags(bikesAt(g.key), "0.7rem")}
+                    </div>
                     {g.dirs.map((dir) => {
                       const id = g.key + dir;
                       const station = groupStation(g, dir);
@@ -770,7 +790,10 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
                 ))}
                 {busGroups.map(({ name, stops }) => (
                   <div key={`bus-${stops[0].id}`} className="text-xs">
-                    <h2 className="text-sm font-semibold mb-1">{name}</h2>
+                    <div className="flex items-center gap-1 mb-1 min-w-0">
+                      <FitTitle text={name} font="0.875rem" className="font-semibold" />
+                      {bikeTags(bikesAt(`bus:${name}`), "0.7rem")}
+                    </div>
                     {stops.map((stop) => {
                       const data = mtaData.buses?.[stop.id];
                       const buses = data?.buses.slice(0, perDirection) ?? [];
@@ -938,6 +961,105 @@ function FitText({ text, maxRatio = 0.6, minPx = 9 }: { text: string; maxRatio?:
         {text}
       </span>
     </div>
+  );
+}
+
+/**
+ * A one-line heading that shrinks its text (down to `minScale` of `font`) to
+ * leave room for the tags beside it, then cuts off with "…" if still too long.
+ */
+function FitTitle({ text, font, minScale = 0.6, className = "font-bold" }: { text: string; font: string; minScale?: number; className?: string }) {
+  const ref = useRef<HTMLHeadingElement>(null);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const fit = () => {
+      el.style.fontSize = font;
+      if (!el.clientWidth || el.scrollWidth <= el.clientWidth) return;
+      const full = parseFloat(getComputedStyle(el).fontSize);
+      const scale = Math.max(minScale, (el.clientWidth / el.scrollWidth) * 0.98);
+      el.style.fontSize = `${Math.floor(full * scale * 10) / 10}px`;
+    };
+    fit();
+    const ro = new ResizeObserver(fit);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [text, font, minScale]);
+
+  return (
+    <h2 ref={ref} className={`${className} flex-1 min-w-0 whitespace-nowrap overflow-hidden text-ellipsis leading-tight`} style={{ fontSize: font }}>
+      {text}
+    </h2>
+  );
+}
+
+const CITI_BLUE = "#0067B1";
+
+function BikeIcon() {
+  return (
+    <svg viewBox="0 0 24 16" width="1.4em" height="0.95em" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <circle cx="5" cy="11" r="4" />
+      <circle cx="19" cy="11" r="4" />
+      <path d="M5 11 9.5 3.5h6M8 3.5h3M19 11l-4-7.5-5.5 7.5H5" />
+    </svg>
+  );
+}
+
+function BoltIcon() {
+  return (
+    <svg viewBox="0 0 12 16" width="0.7em" height="0.95em" fill="currentColor" aria-hidden>
+      <path d="M7.5 0 0 9h4.5L3 16l9-10H7z" />
+    </svg>
+  );
+}
+
+/**
+ * A Citi Bike dock as a tag: classic bikes, e-bikes, and open docks to park in.
+ * A count of 0 shows red and 1-2 amber, so a glance says whether to bother.
+ */
+function BikeTag({ name, counts, size }: { name: string; counts: BikeCounts | null | undefined; size: string }) {
+  const tone = (n: number) => (n === 0 ? "#FCA5A5" : n <= 2 ? "#FDE68A" : "#FFFFFF");
+  const seg = "flex items-center gap-[0.25em] px-[0.4em] py-[0.25em]";
+  return (
+    <span
+      title={name}
+      className="inline-flex items-stretch flex-shrink-0 rounded-[0.4em] overflow-hidden font-bold leading-none whitespace-nowrap tabular-nums"
+      style={{ fontSize: size, background: CITI_BLUE, color: "white" }}
+    >
+      {!counts ? (
+        <span className={seg}>
+          <BikeIcon />
+          <span className="opacity-70">{counts === null ? "n/a" : "…"}</span>
+        </span>
+      ) : !counts.renting ? (
+        <span className={seg}>
+          <BikeIcon />
+          <span>Closed</span>
+        </span>
+      ) : (
+        <>
+          <span className={seg} style={{ color: tone(counts.classic) }} aria-label={`${counts.classic} bikes`}>
+            <BikeIcon />
+            {counts.classic}
+          </span>
+          <span className={seg} style={{ color: tone(counts.ebikes), paddingLeft: 0 }} aria-label={`${counts.ebikes} e-bikes`}>
+            <BoltIcon />
+            {counts.ebikes}
+          </span>
+          <span
+            className={seg}
+            style={{ background: "rgba(255,255,255,0.18)", color: counts.returning ? tone(counts.docks) : tone(0) }}
+            aria-label={`${counts.docks} open docks`}
+          >
+            <span className="rounded-[0.2em] px-[0.2em] text-[0.8em]" style={{ background: "white", color: CITI_BLUE }}>
+              P
+            </span>
+            {counts.returning ? counts.docks : 0}
+          </span>
+        </>
+      )}
+    </span>
   );
 }
 

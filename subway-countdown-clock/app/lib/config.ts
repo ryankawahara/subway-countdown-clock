@@ -6,7 +6,15 @@ const COMPLEX = complexOf as Record<string, string>;
 export type DisplayMode = "portrait" | "compact" | "normal";
 
 /** A bus stop on the clock. Name and direction come from the stop list, so the clock can label it even with no buses due. */
-export type BusStop = { id: string; name: string; toward: string };
+export type BusStop = { id: string; name: string; toward: string; lat?: number; lon?: number };
+
+/**
+ * A favorite Citi Bike dock. Its counts show as a tag in the heading of the
+ * station or bus stop in `near` (a StationGroup key, or "bus:<stop name>"):
+ * the closest one, worked out on /setup, unless `pinned` (the user chose).
+ * With no such heading on the clock, it shows under the time.
+ */
+export type BikeDock = { id: string; name: string; lat: number; lon: number; near: string | null; pinned: boolean };
 
 /** Where to get the weather for (the clock asks Open-Meteo directly). */
 export type Weather = { lat: number; lon: number; label: string };
@@ -16,6 +24,7 @@ export type ClockConfig = {
   buses: BusStop[]; // shown after the stations, in this order
   combine: string[]; // station complexes shown as one station with all their lines (MTA complex ids)
   weather: Weather | null; // shown next to the time; null = off
+  bikes: BikeDock[]; // Citi Bike docks, in order
   displayMode: DisplayMode;
   zoom: number; // percent, 50-200
 };
@@ -26,11 +35,14 @@ export const DISPLAY_MODES: { id: DisplayMode; label: string; hint: string }[] =
   { id: "normal", label: "Normal", hint: "Big text, one column" },
 ];
 
-export const DEFAULT_CONFIG: ClockConfig = { stations: [], buses: [], combine: [], weather: null, displayMode: "portrait", zoom: 100 };
+export const DEFAULT_CONFIG: ClockConfig = { stations: [], buses: [], combine: [], weather: null, bikes: [], displayMode: "portrait", zoom: 100 };
 
 const STOP_ID_RE = /^[A-Z0-9]{2,4}[NS]$/;
 const BUS_STOP_RE = /^\d{3,7}$/; // same as worker/bus.js
 export const MAX_BUS_STOPS = 6; // same as worker/bus.js
+const BIKE_DOCK_RE = /^[A-Za-z0-9._-]{1,64}$/; // same as worker/bikes.js
+export const MAX_BIKE_DOCKS = 6; // same as worker/bikes.js
+const coord = (v: unknown, max: number) => (typeof v === "number" && Math.abs(v) <= max ? Math.round(v * 1e5) / 1e5 : undefined);
 const shortText = (v: unknown) => (typeof v === "string" ? v.slice(0, 80) : "");
 
 /** Turns whatever the server holds into a valid config (fills gaps with defaults). */
@@ -49,7 +61,9 @@ export function normalizeConfig(raw: unknown): ClockConfig {
     const id = b && typeof b === "object" ? (b as Record<string, unknown>).id : null;
     if (typeof id !== "string" || !BUS_STOP_RE.test(id) || buses.some((x) => x.id === id)) continue;
     const r = b as Record<string, unknown>;
-    buses.push({ id, name: shortText(r.name) || `Stop ${id}`, toward: shortText(r.toward) });
+    const lat = coord(r.lat, 90);
+    const lon = coord(r.lon, 180);
+    buses.push({ id, name: shortText(r.name) || `Stop ${id}`, toward: shortText(r.toward), ...(lat !== undefined && lon !== undefined ? { lat, lon } : {}) });
     if (buses.length === MAX_BUS_STOPS) break;
   }
   const combine = Array.isArray(c.combine)
@@ -60,7 +74,18 @@ export function normalizeConfig(raw: unknown): ClockConfig {
   if (w && typeof w === "object" && typeof w.lat === "number" && typeof w.lon === "number" && Math.abs(w.lat) <= 90 && Math.abs(w.lon) <= 180) {
     weather = { lat: Math.round(w.lat * 1e3) / 1e3, lon: Math.round(w.lon * 1e3) / 1e3, label: shortText(w.label) || "Here" };
   }
-  return { stations, buses, combine, weather, displayMode, zoom };
+  const bikes: BikeDock[] = [];
+  for (const b of Array.isArray(c.bikes) ? c.bikes : []) {
+    const r = (b && typeof b === "object" ? b : {}) as Record<string, unknown>;
+    const id = r.id;
+    const lat = coord(r.lat, 90);
+    const lon = coord(r.lon, 180);
+    if (typeof id !== "string" || !BIKE_DOCK_RE.test(id) || lat === undefined || lon === undefined || bikes.some((x) => x.id === id)) continue;
+    const near = typeof r.near === "string" && /^(bus:.{1,80}|c?\d{1,4}|[A-Z0-9]{2,4})$/.test(r.near) ? r.near : null;
+    bikes.push({ id, name: shortText(r.name) || "Citi Bike", lat, lon, near, pinned: r.pinned === true && near !== null });
+    if (bikes.length === MAX_BIKE_DOCKS) break;
+  }
+  return { stations, buses, combine, weather, bikes, displayMode, zoom };
 }
 
 export type StationGroup = {
