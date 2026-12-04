@@ -562,7 +562,7 @@ function firstTranslationRange(r, end) {
 
 function readAlert(r, end) {
   const alert = {
-    activePeriod: null, // first TimeRange only, like server.js
+    activePeriods: [], // every TimeRange: planned work often has one per night
     routes: [],
     cause: 1, // UNKNOWN_CAUSE (proto default)
     effect: 8, // UNKNOWN_EFFECT (proto default)
@@ -580,17 +580,15 @@ function readAlert(r, end) {
       const len = r.uvarint();
       const fEnd = r.pos + len;
       if (field === 1) {
-        if (alert.activePeriod === null) {
-          let start = 0;
-          let stop = 0;
-          while (r.pos < fEnd) {
-            const t = r.uvarint();
-            if (t >>> 3 === 1 && (t & 7) === 0) start = r.uvarint();
-            else if (t >>> 3 === 2 && (t & 7) === 0) stop = r.uvarint();
-            else r.skip(t & 7);
-          }
-          alert.activePeriod = { start: start || null, end: stop || null };
+        let start = 0;
+        let stop = 0;
+        while (r.pos < fEnd) {
+          const t = r.uvarint();
+          if (t >>> 3 === 1 && (t & 7) === 0) start = r.uvarint();
+          else if (t >>> 3 === 2 && (t & 7) === 0) stop = r.uvarint();
+          else r.skip(t & 7);
         }
+        alert.activePeriods.push({ start: start || null, end: stop || null });
       } else if (field === 5) {
         while (r.pos < fEnd) {
           const t = r.uvarint();
@@ -650,7 +648,7 @@ export function decodeAlerts(bytes) {
         headerText: (hr && r.utf8(hr[0], hr[1])) || "Service Alert",
         descriptionText: dr ? r.utf8(dr[0], dr[1]) : "",
         affectedLines: alert.routes,
-        activePeriod: alert.activePeriod,
+        activePeriods: alert.activePeriods, // /api/service-alerts picks the current one
         isPlanned:
           alert.cause === 9 || alert.cause === 10 || (id !== null && id.includes("planned_work")),
         cause: alert.cause || 1,

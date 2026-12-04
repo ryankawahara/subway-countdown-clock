@@ -272,13 +272,23 @@ async function handleServiceAlerts(url) {
 
   try {
     const all = (await getAlerts()) || [];
-    const alerts = all.filter((a) => a.affectedLines.some((l) => requested.includes(l)));
+    const now = Math.floor(Date.now() / 1000);
+    // Only alerts in effect now, each with the time window it's in (an alert
+    // with no windows is always in effect). Upcoming planned work is left out,
+    // so it can't crowd today's alerts out of the list.
+    const alerts = [];
+    for (const { activePeriods, ...a } of all) {
+      if (!a.affectedLines.some((l) => requested.includes(l))) continue;
+      const current = activePeriods.find((p) => (!p.start || p.start <= now) && (!p.end || now <= p.end));
+      if (activePeriods.length > 0 && !current) continue;
+      alerts.push({ ...a, activePeriod: current ?? null });
+    }
     alerts.sort((a, b) => {
       if (!a.isPlanned && b.isPlanned) return -1;
       if (a.isPlanned && !b.isPlanned) return 1;
       return (b.activePeriod?.start || 0) - (a.activePeriod?.start || 0);
     });
-    return json({ alerts: alerts.slice(0, 10) });
+    return json({ alerts: alerts.slice(0, 20) });
   } catch (err) {
     console.error("Service alerts error:", String(err));
     return json({ alerts: [] });

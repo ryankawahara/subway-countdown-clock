@@ -11,7 +11,12 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalS
 import { Bullet, alertLines } from "./lib/lines";
 import { type ClockConfig, groupStations, normalizeConfig } from "./lib/config";
 
-const MAX_NUM = 3;
+/** How many trains each direction shows, by layout. Alerts follow what's on screen. */
+function trainsShown(mode: ClockConfig["displayMode"], groupCount: number) {
+  if (mode === "portrait") return groupCount <= 2 ? 4 : 3;
+  if (mode === "compact") return 2;
+  return 3;
+}
 const SLOW_POLL_MS = 15_000; // settings check once set up
 const FAST_POLL_MS = 3_000; // while a code is showing, or just after a phone links
 const FAST_AFTER_LINK_MS = 5 * 60_000;
@@ -453,9 +458,23 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
   const stationName = (base: string) =>
     mtaData?.stations[`${base}N`]?.name || mtaData?.stations[`${base}S`]?.name || base;
 
-  // Currently active alerts, split into service changes and planned work
+  // Lines with a train on screen right now ("6X" counts as 6X and 6).
+  const perDirection = trainsShown(displayMode, groups.length);
+  const visibleLines = new Set<string>();
+  if (mtaData) {
+    for (const id of config.stations) {
+      for (const t of mtaData.stations[id]?.trains.slice(0, perDirection) ?? []) {
+        for (const l of alertLines(t.trainId)) visibleLines.add(l);
+      }
+    }
+  }
+
+  // Currently active alerts about a line on screen, split into service changes
+  // and planned work. (Alerts are fetched for every line in the train data, so
+  // the list doesn't refetch each time a train comes or goes.)
   const nowSecs = Math.floor(Date.now() / 1000);
   const currentAlerts = serviceAlerts.filter((alert) => {
+    if (!alert.affectedLines.some((l) => visibleLines.has(l))) return false;
     if (!alert.activePeriod) return true;
     const { start, end } = alert.activePeriod;
     return (!start || nowSecs >= start) && (end === null || nowSecs <= end);
@@ -493,8 +512,8 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
             <h1 className="text-lg font-bold">{timeString}</h1>
           </div>
           <div className="space-y-1">
-            <AlertTicker alerts={activeAlerts} className="bg-red-600" icon="⚠" onOpen={setExpandedAlert} />
-            <AlertTicker alerts={plannedAlerts} className="bg-blue-600" icon="🔧" onOpen={setExpandedAlert} />
+            <AlertTicker alerts={activeAlerts} visibleLines={visibleLines} className="bg-red-600" onOpen={setExpandedAlert} />
+            <AlertTicker alerts={plannedAlerts} visibleLines={visibleLines} className="bg-blue-600" onOpen={setExpandedAlert} />
           </div>
         </div>
       )}
@@ -516,7 +535,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
               // Portrait: 480x800, fills the screen
               <div className="flex flex-col flex-1 justify-between gap-1">
                 {groups.map(({ base, dirs }) => {
-                  const maxTrains = groups.length <= 2 ? 4 : 3;
+                  const maxTrains = perDirection;
                   // Big minutes shrink when needed so every row fits the screen:
                   // ~88vh to share once the time is shown, ~6vh per station
                   // heading, ~5.5vh per alert ticker, ~1.5vh padding per row.
@@ -583,7 +602,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
                               toggleTimeFormat(id);
                             }}
                           >
-                            {station.trains.slice(0, 2).map((train, index) => (
+                            {station.trains.slice(0, perDirection).map((train, index) => (
                               <li key={index} className="p-1 rounded bg-gray-600 flex items-center gap-1">
                                 <Bullet line={train.trainId} size="1.25rem" fontSize="0.75rem" />
                                 <div className="flex-1 min-w-0">
@@ -622,7 +641,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
                           toggleTimeFormat(stationId);
                         }}
                       >
-                        {station.trains.slice(0, MAX_NUM).map((train, index) => (
+                        {station.trains.slice(0, perDirection).map((train, index) => (
                           <li key={index} className="p-2 rounded bg-gray-600 flex items-center gap-3">
                             <Bullet line={train.trainId} size="2rem" fontSize="0.875rem" />
                             <div className="flex-1">
@@ -718,47 +737,65 @@ function FitText({ text, maxRatio = 0.6, minPx = 9 }: { text: string; maxRatio?:
 // ---------------------------------------------------------------------------
 // Service alerts
 
+const TICKER_PX_PER_SEC = 70;
+
+/**
+ * One alert at a time: the bullets of its lines that are on screen stay put on
+ * the left, and the text scrolls in from the right and out behind them. Then
+ * the next alert.
+ */
 function AlertTicker({
   alerts,
+  visibleLines,
   className,
-  icon,
   onOpen,
 }: {
   alerts: ServiceAlert[];
+  visibleLines: Set<string>;
   className: string;
-  icon: string;
   onOpen: (alert: ServiceAlert) => void;
 }) {
-  if (alerts.length === 0) return null;
-  const item = (alert: ServiceAlert, key: string) => (
-    <span
-      key={key}
-      className="inline-block mr-16"
+  const [turn, setTurn] = useState(0);
+  const lane = useRef<HTMLDivElement>(null);
+  const text = useRef<HTMLDivElement>(null);
+  const alert = alerts.length > 0 ? alerts[turn % alerts.length] : null;
+  const headerText = alert?.headerText ?? "";
+
+  useLayoutEffect(() => {
+    const l = lane.current;
+    const t = text.current;
+    if (!l || !t || !headerText) return;
+    const from = l.clientWidth;
+    const to = -t.scrollWidth;
+    const anim = t.animate([{ transform: `translateX(${from}px)` }, { transform: `translateX(${to}px)` }], {
+      duration: ((from - to) / TICKER_PX_PER_SEC) * 1000,
+      easing: "linear",
+    });
+    anim.onfinish = () => setTurn((n) => n + 1);
+    return () => anim.cancel();
+  }, [headerText, turn]);
+
+  if (!alert) return null;
+
+  // Affected lines that are on screen, one bullet per look (6 and 6X are both drawn).
+  const bullets = [...new Set(alert.affectedLines.filter((l) => visibleLines.has(l)))];
+
+  return (
+    <div
+      className={`${className} text-white pl-2 pr-0 py-1.5 rounded text-base cursor-pointer flex items-center gap-2`}
       onClick={(e) => {
         e.stopPropagation();
         onOpen(alert);
       }}
     >
-      <span className="font-semibold">{alert.affectedLines.length > 0 && `[${alert.affectedLines.join(",")}] `}</span>
-      <span>{alert.headerText}</span>
-    </span>
-  );
-  return (
-    <div
-      className={`${className} text-white px-3 py-2 rounded text-base overflow-hidden relative cursor-pointer`}
-      onClick={(e) => {
-        e.stopPropagation();
-        onOpen(alerts[0]);
-      }}
-    >
-      <div className="flex items-center gap-2">
-        <span className="font-bold flex-shrink-0">{icon}</span>
-        <div className="flex-1 overflow-hidden relative">
-          {/* Listed twice so the scroll loops seamlessly */}
-          <div className="animate-scroll whitespace-nowrap">
-            {alerts.map((a) => item(a, a.id))}
-            {alerts.map((a) => item(a, `${a.id}-dup`))}
-          </div>
+      <div className="flex gap-1 flex-shrink-0">
+        {bullets.map((line) => (
+          <Bullet key={line} line={line} size="1.6rem" fontSize="0.9rem" />
+        ))}
+      </div>
+      <div ref={lane} className="flex-1 min-w-0 overflow-hidden">
+        <div ref={text} className="whitespace-nowrap w-max" style={{ transform: "translateX(100vw)" }}>
+          {headerText}
         </div>
       </div>
     </div>
