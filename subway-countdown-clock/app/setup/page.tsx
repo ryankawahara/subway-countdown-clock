@@ -8,10 +8,12 @@ import stationList from "../lib/stations.json";
 import { Bullet, BusBadge } from "../lib/lines";
 import {
   type BikeDock,
+  type BikeRole,
   type BusStop,
   type ClockConfig,
   DEFAULT_CONFIG,
   DISPLAY_MODES,
+  MAX_BIKE_ALTS,
   MAX_BIKE_DOCKS,
   MAX_BUS_STOPS,
   complexOfStation,
@@ -212,6 +214,10 @@ function LinkScreen({ initialCode, error, onSubmit }: { initialCode: string; err
 function Editor({ saved, onSaved, onUnlink }: { saved: ClockConfig | null; onSaved: (c: ClockConfig) => void; onUnlink: () => void }) {
   const [draft, setDraft] = useState<ClockConfig>(saved ?? DEFAULT_CONFIG);
   const [status, setStatus] = useState<{ kind: "ok" | "err" | "busy"; text: string } | null>(null);
+  // Citi Bike's dock list (~800 KB), loaded only when the Citi Bike settings are used.
+  const [bikeInfo, setBikeInfo] = useState<BikeInfo[] | null>(null);
+  const [bikeInfoError, setBikeInfoError] = useState(false);
+  const [bikeInfoLoading, setBikeInfoLoading] = useState(false);
 
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved ?? DEFAULT_CONFIG) || !saved;
   const groups = groupStations(draft.stations, draft.combine);
@@ -271,6 +277,29 @@ function Editor({ saved, onSaved, onUnlink }: { saved: ClockConfig | null; onSav
           ? [...d.bikes, dock]
           : d.bikes,
     }));
+  }
+
+  function loadBikeInfo() {
+    if (bikeInfo || bikeInfoLoading) return;
+    setBikeInfoLoading(true);
+    setBikeInfoError(false);
+    fetch(BIKE_INFO_URL)
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+      .then((data: { data: { stations: BikeInfo[] } }) => {
+        const list = data.data.stations.filter((d) => d.capacity > 0);
+        setBikeInfo(list);
+        // Docks saved before backups existed get theirs now.
+        if (draft.bikes.some((b) => b.alts.length === 0)) {
+          update((d) => ({ bikes: d.bikes.map((b) => (b.alts.length ? b : { ...b, alts: altsFor(b, list) })) }));
+        }
+      })
+      .catch(() => setBikeInfoError(true))
+      .finally(() => setBikeInfoLoading(false));
+  }
+
+  function setBikeRole(id: string, role: BikeRole) {
+    update((d) => ({ bikes: d.bikes.map((b) => (b.id === id ? { ...b, role } : b)) }));
+    loadBikeInfo();
   }
 
   /** Where a dock shows: "" = with the closest, else a spot key. */
@@ -414,7 +443,9 @@ function Editor({ saved, onSaved, onUnlink }: { saved: ClockConfig | null; onSav
       <section className="mt-10 mb-8">
         <h2 className="text-lg font-semibold mb-1">Citi Bike docks</h2>
         <p className="text-sm text-gray-400 mb-3">
-          Bikes, e-bikes and open docks, shown as a tag next to a station&apos;s name: the closest one unless you choose.
+          Bikes, e-bikes and open docks, shown as a tag next to a station&apos;s name: the closest one unless you choose. Mark
+          where you pick up and where you drop off, and the clock suggests the nearest other dock when there are no bikes or no
+          room.
         </p>
         {draft.bikes.length === 0 ? (
           <p className="text-gray-400 bg-gray-800 rounded-lg p-4">None. Add one below if you like.</p>
@@ -427,6 +458,22 @@ function Editor({ saved, onSaved, onUnlink }: { saved: ClockConfig | null; onSav
                 <li key={b.id} className="bg-gray-800 rounded-lg p-3 flex items-center gap-3">
                   <div className="flex-1 min-w-0">
                     <div className="font-semibold">{b.name}</div>
+                    <div className="grid grid-cols-3 gap-1 mt-2" role="group" aria-label={`What ${b.name} is for`}>
+                      {BIKE_ROLES.map((r) => (
+                        <button
+                          key={r.id}
+                          onClick={() => setBikeRole(b.id, r.id)}
+                          aria-pressed={b.role === r.id}
+                          className={`rounded-lg px-1 py-1.5 text-sm leading-tight ${b.role === r.id ? "bg-blue-600" : "bg-gray-700 hover:bg-gray-600"}`}
+                        >
+                          {r.label}
+                        </button>
+                      ))}
+                    </div>
+                    <p className="text-xs text-gray-400 mt-1">
+                      {BIKE_ROLES.find((r) => r.id === b.role)?.hint}
+                      {b.role !== "both" && b.alts.length > 0 && ` Backup: ${b.alts.map((a) => a.name).join(", ")}.`}
+                    </p>
                     <label className="flex items-center gap-2 mt-1.5 text-sm text-gray-400">
                       Show with
                       <select
@@ -453,7 +500,14 @@ function Editor({ saved, onSaved, onUnlink }: { saved: ClockConfig | null; onSav
         )}
       </section>
 
-      <BikePicker selected={draft.bikes} spots={spotsOf(draft)} onToggle={toggleBike} />
+      <BikePicker
+        selected={draft.bikes}
+        spots={spotsOf(draft)}
+        docks={bikeInfo}
+        loadError={bikeInfoError}
+        onLoad={loadBikeInfo}
+        onToggle={toggleBike}
+      />
 
       {/* Display settings */}
       <section className="mt-10">
@@ -854,10 +908,39 @@ function placeBikes(c: ClockConfig): BikeDock[] {
 // station_information.json fields used here (GBFS)
 type BikeInfo = { station_id: string; name: string; lat: number; lon: number; capacity: number };
 const BIKE_INFO_URL = "https://gbfs.lyft.com/gbfs/2.3/bkn/en/station_information.json";
+const BIKE_ALT_MAX_FEET = 3000; // backups within about 10 minutes' walk
 
-function BikePicker({ selected, spots, onToggle }: { selected: BikeDock[]; spots: Spot[]; onToggle: (dock: BikeDock) => void }) {
-  const [docks, setDocks] = useState<BikeInfo[] | null>(null);
-  const [loadError, setLoadError] = useState(false);
+const BIKE_ROLES: { id: BikeRole; label: string; hint: string }[] = [
+  { id: "both", label: "Bikes & docks", hint: "Shows bikes, e-bikes and open docks." },
+  { id: "pickup", label: "Picking up", hint: "Shows bikes and e-bikes; if there are none, the nearest dock that has some." },
+  { id: "dropoff", label: "Dropping off", hint: "Shows open docks; if it's full, the nearest dock with room." },
+];
+
+/** The nearest other docks, closest first: offered on the clock when this one is empty or full. */
+function altsFor(dock: { id: string; lat: number; lon: number }, docks: BikeInfo[]) {
+  return docks
+    .filter((d) => d.station_id !== dock.id)
+    .map((d) => ({ id: d.station_id, name: d.name, feet: Math.round(feetBetween(dock.lat, dock.lon, d.lat, d.lon)) }))
+    .filter((a) => a.feet <= BIKE_ALT_MAX_FEET)
+    .sort((a, b) => a.feet - b.feet)
+    .slice(0, MAX_BIKE_ALTS);
+}
+
+function BikePicker({
+  selected,
+  spots,
+  docks,
+  loadError,
+  onLoad,
+  onToggle,
+}: {
+  selected: BikeDock[];
+  spots: Spot[];
+  docks: BikeInfo[] | null;
+  loadError: boolean;
+  onLoad: () => void;
+  onToggle: (dock: BikeDock) => void;
+}) {
   const [query, setQuery] = useState("");
   const [near, setNear] = useState<{ lat: number; lon: number } | null>(null);
   const [nearStatus, setNearStatus] = useState("");
@@ -865,11 +948,7 @@ function BikePicker({ selected, spots, onToggle }: { selected: BikeDock[]; spots
 
   const load = () => {
     setOpen(true);
-    if (docks || loadError) return;
-    fetch(BIKE_INFO_URL)
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
-      .then((data: { data: { stations: BikeInfo[] } }) => setDocks(data.data.stations.filter((d) => d.capacity > 0)))
-      .catch(() => setLoadError(true));
+    onLoad();
   };
 
   const index = useMemo(() => docks?.map((d) => words(d.name)) ?? [], [docks]);
@@ -967,6 +1046,8 @@ function BikePicker({ selected, spots, onToggle }: { selected: BikeDock[]; spots
                       lon: Math.round(d.lon * 1e5) / 1e5,
                       near: null,
                       pinned: false,
+                      role: "both",
+                      alts: altsFor({ id: d.station_id, lat: d.lat, lon: d.lon }, docks ?? []),
                     })
                   }
                   disabled={!on && full}

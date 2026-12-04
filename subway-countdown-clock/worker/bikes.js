@@ -4,13 +4,29 @@
 // The live feed is one ~1 MB uncompressed file for the whole city. Parsing it
 // all would cost more CPU than the free plan allows per request, so it's kept
 // as text (fetched at most once a minute per Worker instance, shared by every
-// clock) and each wanted dock is found with a native string search; only its
-// own small object is parsed.
+// clock). Once per download, one pass of native string searches notes where
+// each dock's object starts; after that each wanted dock is a map lookup and
+// only its own small object is parsed.
 
 const STATUS_URL = "https://gbfs.lyft.com/gbfs/2.3/bkn/en/station_status.json";
 const STATUS_TTL_MS = 60 * 1000; // the feed's own ttl
 export const BIKE_DOCK_RE = /^[A-Za-z0-9._-]{1,64}$/; // UUIDs and long numeric ids
-export const MAX_BIKE_DOCKS = 6;
+// Up to 6 favorites, each with up to 3 nearby backups (offered when it's empty or full).
+export const MAX_BIKE_DOCKS = 24;
+
+let indexed = { text: null, at: new Map() }; // dock id -> offset of its object in text
+
+function indexOf(text) {
+  if (indexed.text === text) return indexed.at;
+  const at = new Map();
+  const key = '"station_id": "';
+  for (let i = text.indexOf(key); i >= 0; i = text.indexOf(key, i + 1)) {
+    const start = i + key.length;
+    at.set(text.slice(start, text.indexOf('"', start)), i);
+  }
+  indexed = { text, at };
+  return at;
+}
 
 async function fetchStatusText() {
   const res = await fetch(STATUS_URL);
@@ -49,12 +65,11 @@ export async function getBikeDocks(ids, cached) {
     console.error("Citi Bike failed:", String(err));
   }
   const docks = {};
+  const index = text ? indexOf(text) : null;
   for (const id of ids) {
     docks[id] = null;
-    if (!text) continue;
-    // A station's object starts {"station_id": "<id>", ... and its id is unique.
-    const at = text.indexOf(`"${id}"`);
-    if (at < 0) continue;
+    const at = index?.get(id);
+    if (at === undefined) continue;
     try {
       const s = JSON.parse(objectAround(text, at));
       if (s.station_id !== id) continue;

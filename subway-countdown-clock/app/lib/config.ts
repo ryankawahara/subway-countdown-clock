@@ -13,8 +13,23 @@ export type BusStop = { id: string; name: string; toward: string; lat?: number; 
  * station or bus stop in `near` (a StationGroup key, or "bus:<stop name>"):
  * the closest one, worked out on /setup, unless `pinned` (the user chose).
  * With no such heading on the clock, it shows under the time.
+ * `role` says what it's for: "pickup" shows bikes only, "dropoff" open docks
+ * only. `alts` are the nearest other docks (closest first), offered on the
+ * clock when this one has no bikes (pickup) or no room (dropoff).
  */
-export type BikeDock = { id: string; name: string; lat: number; lon: number; near: string | null; pinned: boolean };
+export type BikeRole = "both" | "pickup" | "dropoff";
+export type BikeAlt = { id: string; name: string; feet: number };
+export type BikeDock = {
+  id: string;
+  name: string;
+  lat: number;
+  lon: number;
+  near: string | null;
+  pinned: boolean;
+  role: BikeRole;
+  alts: BikeAlt[];
+};
+export const MAX_BIKE_ALTS = 3;
 
 /** Where to get the weather for (the clock asks Open-Meteo directly). */
 export type Weather = { lat: number; lon: number; label: string };
@@ -82,7 +97,15 @@ export function normalizeConfig(raw: unknown): ClockConfig {
     const lon = coord(r.lon, 180);
     if (typeof id !== "string" || !BIKE_DOCK_RE.test(id) || lat === undefined || lon === undefined || bikes.some((x) => x.id === id)) continue;
     const near = typeof r.near === "string" && /^(bus:.{1,80}|c?\d{1,4}|[A-Z0-9]{2,4})$/.test(r.near) ? r.near : null;
-    bikes.push({ id, name: shortText(r.name) || "Citi Bike", lat, lon, near, pinned: r.pinned === true && near !== null });
+    const role: BikeRole = r.role === "pickup" || r.role === "dropoff" ? r.role : "both";
+    const alts: BikeAlt[] = [];
+    for (const a of Array.isArray(r.alts) ? r.alts : []) {
+      const x = (a && typeof a === "object" ? a : {}) as Record<string, unknown>;
+      if (typeof x.id !== "string" || !BIKE_DOCK_RE.test(x.id) || x.id === id || alts.some((y) => y.id === x.id)) continue;
+      alts.push({ id: x.id, name: shortText(x.name) || "Citi Bike", feet: typeof x.feet === "number" && x.feet >= 0 ? Math.round(x.feet) : 0 });
+      if (alts.length === MAX_BIKE_ALTS) break;
+    }
+    bikes.push({ id, name: shortText(r.name) || "Citi Bike", lat, lon, near, pinned: r.pinned === true && near !== null, role, alts });
     if (bikes.length === MAX_BIKE_DOCKS) break;
   }
   return { stations, buses, combine, weather, bikes, displayMode, zoom };

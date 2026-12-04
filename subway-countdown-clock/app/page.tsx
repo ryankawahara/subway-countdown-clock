@@ -9,7 +9,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Bullet, BusBadge, alertLines } from "./lib/lines";
-import { type BikeDock, type ClockConfig, type StationGroup, type Weather, groupBuses, groupStations, normalizeConfig } from "./lib/config";
+import { type BikeAlt, type BikeDock, type BikeRole, type ClockConfig, type StationGroup, type Weather, groupBuses, groupStations, normalizeConfig } from "./lib/config";
 
 /** Bus Time's distance text, short enough for a row: "2 stops away" -> "2 stops". */
 function shortDistance(distance: string | null) {
@@ -389,7 +389,10 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
 
   const stationsKey = config.stations.join(",");
   const busKey = config.buses.map((b) => b.id).join(",");
-  const bikeKey = config.bikes.map((b) => b.id).join(",");
+  // Favorite docks, plus the backups of pickup and drop-off docks (to suggest one when they're empty or full).
+  const bikeKey = [
+    ...new Set(config.bikes.flatMap((b) => [b.id, ...(b.role === "both" ? [] : b.alts.map((a) => a.id))])),
+  ].join(",");
   const groups = groupStations(config.stations, config.combine);
 
   // ⚙️ button: shown for a few seconds at start and after each tap.
@@ -557,7 +560,14 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
   const bikesAt = (key: string) => (displayMode === "normal" ? [] : config.bikes.filter((b) => b.near === key));
   const looseBikes = config.bikes.filter((b) => displayMode === "normal" || !b.near || !headingKeys.has(b.near));
   const bikeTags = (docks: BikeDock[], size: string) =>
-    docks.map((b) => <BikeTag key={b.id} name={b.name} counts={mtaData?.bikes?.[b.id]} size={size} />);
+    docks.map((b) => <BikeTag key={b.id} name={b.name} role={b.role} counts={mtaData?.bikes?.[b.id]} size={size} />);
+  // "No bikes here, try ..." lines for pickup docks with no bikes and drop-off docks with no room.
+  const bikeAdvice = (docks: BikeDock[], size: string) =>
+    docks.flatMap((b) => {
+      const advice = adviceFor(b, mtaData?.bikes);
+      return advice ? [<BikeAdviceLine key={b.id} advice={advice} size={size} />] : [];
+    });
+  const adviceCount = (docks: BikeDock[]) => docks.filter((b) => adviceFor(b, mtaData?.bikes)).length;
 
   // Portrait sizing: big minutes shrink when needed so every row fits the
   // screen: ~88vh to share once the time is shown, ~6vh per station or bus
@@ -583,7 +593,11 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
     displayMode === "portrait"
       ? [...stationAlerts.values()].filter((x) => x.alerts.length > 0).length
       : (activeAlerts.length > 0 ? 1 : 0) + (plannedAlerts.length > 0 ? 1 : 0);
-  const rowVh = (88 - groupCount * 6 - tickers * 5) / (Math.max(1, groupCount) * perDirection) - 1.5;
+  const adviceLines =
+    adviceCount(looseBikes) +
+    groups.reduce((n, g) => n + adviceCount(bikesAt(g.key)), 0) +
+    busGroups.reduce((n, b) => n + adviceCount(bikesAt(`bus:${b.name}`)), 0);
+  const rowVh = (88 - groupCount * 6 - tickers * 5 - adviceLines * 3.5) / (Math.max(1, groupCount) * perDirection) - 1.5;
   const minutesFont = `clamp(1.5rem, ${Math.min(8, rowVh).toFixed(2)}vh, 4rem)`;
   // Every column has the same number of equal rows, filling its station's share
   // of the screen (no gaps below short lists; rows line up across columns).
@@ -620,6 +634,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
             <WeatherLine weather={config.weather} />
           </div>
           {looseBikes.length > 0 && <div className="flex flex-wrap gap-1.5 mb-1">{bikeTags(looseBikes, subFont)}</div>}
+          {bikeAdvice(looseBikes, subFont)}
           {displayMode === "compact" && (
             <div className="space-y-1">
               <AlertTicker alerts={activeAlerts} visibleLines={visibleLines} onOpen={setExpandedAlert} />
@@ -638,6 +653,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
             </div>
           )}
           {displayMode === "normal" && looseBikes.length > 0 && <div className="flex flex-wrap gap-2 mt-2">{bikeTags(looseBikes, "1.125rem")}</div>}
+          {displayMode === "normal" && bikeAdvice(looseBikes, "1rem")}
           <div className={displayMode === "normal" ? "mt-4" : "flex-1 flex flex-col min-h-0"}>
             {groupCount === 0 ? (
               <div className="flex-1 flex flex-col items-center justify-center text-center gap-4 py-8">
@@ -661,6 +677,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
                         <FitTitle text={groupName(g)} font={headingFont} />
                         {bikeTags(bikesAt(key), subFont)}
                       </div>
+                      {bikeAdvice(bikesAt(key), subFont)}
                       {here && here.alerts.length > 0 && (
                         <AlertTicker alerts={here.alerts} visibleLines={here.lines} onOpen={setExpandedAlert} small />
                       )}
@@ -704,6 +721,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
                       <FitTitle text={name} font={headingFont} />
                       {bikeTags(bikesAt(`bus:${name}`), subFont)}
                     </div>
+                    {bikeAdvice(bikesAt(`bus:${name}`), subFont)}
                     <div className={`grid ${stops.length > 1 ? "grid-cols-2" : "grid-cols-1"} gap-2 flex-1`}>
                       {stops.map((stop) => {
                         const data = mtaData.buses?.[stop.id];
@@ -754,6 +772,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
                       <FitTitle text={groupName(g)} font="0.875rem" className="font-semibold" />
                       {bikeTags(bikesAt(g.key), "0.7rem")}
                     </div>
+                    {bikeAdvice(bikesAt(g.key), "0.7rem")}
                     {g.dirs.map((dir) => {
                       const id = g.key + dir;
                       const station = groupStation(g, dir);
@@ -794,6 +813,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
                       <FitTitle text={name} font="0.875rem" className="font-semibold" />
                       {bikeTags(bikesAt(`bus:${name}`), "0.7rem")}
                     </div>
+                    {bikeAdvice(bikesAt(`bus:${name}`), "0.7rem")}
                     {stops.map((stop) => {
                       const data = mtaData.buses?.[stop.id];
                       const buses = data?.buses.slice(0, perDirection) ?? [];
@@ -994,6 +1014,30 @@ function FitTitle({ text, font, minScale = 0.6, className = "font-bold" }: { tex
   );
 }
 
+/** A one-line row that shrinks its text (down to `minScale` of `size`) to fit its width. */
+function FitRow({ size, fitKey, minScale = 0.6, children }: { size: string; fitKey: string; minScale?: number; children: React.ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const fit = () => {
+      el.style.fontSize = size;
+      if (!el.clientWidth || el.scrollWidth <= el.clientWidth) return;
+      const full = parseFloat(getComputedStyle(el).fontSize);
+      el.style.fontSize = `${Math.floor(full * Math.max(minScale, (el.clientWidth / el.scrollWidth) * 0.98) * 10) / 10}px`;
+    };
+    fit();
+    const ro = new ResizeObserver(fit);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [size, fitKey, minScale]); // fitKey: the row's text, so it refits when that changes
+  return (
+    <div ref={ref} className="flex items-center gap-[0.4em] min-w-0 overflow-hidden whitespace-nowrap leading-tight py-[0.15em]" style={{ fontSize: size }}>
+      {children}
+    </div>
+  );
+}
+
 const CITI_BLUE = "#0067B1";
 
 function BikeIcon() {
@@ -1018,7 +1062,7 @@ function BoltIcon() {
  * A Citi Bike dock as a tag: classic bikes, e-bikes, and open docks to park in.
  * A count of 0 shows red and 1-2 amber, so a glance says whether to bother.
  */
-function BikeTag({ name, counts, size }: { name: string; counts: BikeCounts | null | undefined; size: string }) {
+function BikeTag({ name, role, counts, size }: { name: string; role: BikeRole; counts: BikeCounts | null | undefined; size: string }) {
   const tone = (n: number) => (n === 0 ? "#FCA5A5" : n <= 2 ? "#FDE68A" : "#FFFFFF");
   const seg = "flex items-center gap-[0.25em] px-[0.4em] py-[0.25em]";
   return (
@@ -1039,14 +1083,19 @@ function BikeTag({ name, counts, size }: { name: string; counts: BikeCounts | nu
         </span>
       ) : (
         <>
-          <span className={seg} style={{ color: tone(counts.classic) }} aria-label={`${counts.classic} bikes`}>
-            <BikeIcon />
-            {counts.classic}
-          </span>
-          <span className={seg} style={{ color: tone(counts.ebikes), paddingLeft: 0 }} aria-label={`${counts.ebikes} e-bikes`}>
-            <BoltIcon />
-            {counts.ebikes}
-          </span>
+          {role !== "dropoff" && (
+            <>
+              <span className={seg} style={{ color: tone(counts.classic) }} aria-label={`${counts.classic} bikes`}>
+                <BikeIcon />
+                {counts.classic}
+              </span>
+              <span className={seg} style={{ color: tone(counts.ebikes), paddingLeft: 0 }} aria-label={`${counts.ebikes} e-bikes`}>
+                <BoltIcon />
+                {counts.ebikes}
+              </span>
+            </>
+          )}
+          {role !== "pickup" && (
           <span
             className={seg}
             style={{ background: "rgba(255,255,255,0.18)", color: counts.returning ? tone(counts.docks) : tone(0) }}
@@ -1057,9 +1106,82 @@ function BikeTag({ name, counts, size }: { name: string; counts: BikeCounts | nu
             </span>
             {counts.returning ? counts.docks : 0}
           </span>
+          )}
         </>
       )}
     </span>
+  );
+}
+
+type BikeAdvice = { dock: BikeDock; alt: BikeAlt | null; counts: BikeCounts | null };
+
+/** Bikes you can take, or docks you can park in, right now. */
+const usable = (c: BikeCounts | null | undefined, role: BikeRole) =>
+  !c ? 0 : role === "dropoff" ? (c.returning ? c.docks : 0) : c.renting ? c.classic + c.ebikes : 0;
+
+/**
+ * For a pickup dock with no bikes (or a drop-off dock with no room): the
+ * nearest backup with at least 2 (else at least 1), or alt null if none has
+ * any. Null when there's nothing to say (fine, not a pickup/drop-off dock, or
+ * no counts yet).
+ */
+function adviceFor(dock: BikeDock, bikes: Record<string, BikeCounts | null> | undefined): BikeAdvice | null {
+  if (dock.role === "both" || !bikes || !bikes[dock.id] || usable(bikes[dock.id], dock.role) > 0) return null;
+  const alt = dock.alts.find((a) => usable(bikes[a.id], dock.role) >= 2) ?? dock.alts.find((a) => usable(bikes[a.id], dock.role) >= 1);
+  return { dock, alt: alt ?? null, counts: alt ? bikes[alt.id] : null };
+}
+
+/** "0.2 mi" walks as minutes, at about 3 mph. */
+const walkTime = (feet: number) => `${Math.max(1, Math.round(feet / 264))} min`;
+
+/** "Spring St & Hudson St" -> "Spring & Hudson" (street types dropped; names stay if that would empty them). */
+const shortDock = (name: string) =>
+  name
+    .split(" & ")
+    .map((part) => part.replace(/\s+(St|Ave|Av|Pl|Blvd|Rd|Dr|Ln|Ct|Sq|Pkwy|Ter)$/i, "") || part)
+    .join(" & ");
+
+/** "No bikes at Clark St [Henry St & Poplar St 🚲4 ⚡1] 2 min walk" */
+function BikeAdviceLine({ advice, size }: { advice: BikeAdvice; size: string }) {
+  const { dock, alt, counts } = advice;
+  const what = dock.role === "pickup" ? "No bikes" : "No docks";
+  return (
+    <FitRow size={size} fitKey={`${dock.id} ${alt?.id} ${counts?.classic} ${counts?.ebikes} ${counts?.docks}`}>
+      <span className="font-bold flex-shrink-0" style={{ color: "#FCA5A5" }}>
+        {what}
+      </span>
+      {!alt ? (
+        <span className="text-gray-300 flex-shrink-0">at {shortDock(dock.name)} or nearby</span>
+      ) : (
+        <>
+          <span className="text-gray-300 flex-shrink-0">at {shortDock(dock.name)}</span>
+          <span className="text-gray-300 flex-shrink-0">→</span>
+          <span
+            className="inline-flex items-center gap-[0.35em] flex-shrink-0 rounded-[0.4em] px-[0.4em] py-[0.15em] font-bold"
+            style={{ background: CITI_BLUE, color: "white" }}
+          >
+            <span>{shortDock(alt.name)}</span>
+            {counts && dock.role === "pickup" && (
+              <span className="flex items-center gap-[0.25em] flex-shrink-0 tabular-nums">
+                <BikeIcon />
+                {counts.classic}
+                <BoltIcon />
+                {counts.ebikes}
+              </span>
+            )}
+            {counts && dock.role === "dropoff" && (
+              <span className="flex items-center gap-[0.25em] flex-shrink-0 tabular-nums">
+                <span className="rounded-[0.2em] px-[0.2em] text-[0.8em]" style={{ background: "white", color: CITI_BLUE }}>
+                  P
+                </span>
+                {counts.docks}
+              </span>
+            )}
+          </span>
+          <span className="text-gray-400 flex-shrink-0">{walkTime(alt.feet)}</span>
+        </>
+      )}
+    </FitRow>
   );
 }
 
