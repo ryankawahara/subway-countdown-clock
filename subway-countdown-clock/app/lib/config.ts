@@ -60,3 +60,14 @@ export function groupStations(stations: string[]): { base: string; dirs: ("N" | 
   for (const g of groups) g.dirs.sort(); // N before S
   return groups;
 }
+
+/** Bus stops with the same name (the two sides of one street) grouped together, keeping order. */
+export function groupBuses(buses: BusStop[]): { name: string; stops: BusStop[] }[] {
+  const groups: { name: string; stops: BusStop[] }[] = [];
+  for (const b of buses) {
+    const g = groups.find((x) => x.name === b.name);
+    if (g) g.stops.push(b);
+    else groups.push({ name: b.name, stops: [b] });
+  }
+  return groups;
+}

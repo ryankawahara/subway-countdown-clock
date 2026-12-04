@@ -9,7 +9,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Bullet, BusBadge, alertLines } from "./lib/lines";
-import { type ClockConfig, groupStations, normalizeConfig } from "./lib/config";
+import { type ClockConfig, groupBuses, groupStations, normalizeConfig } from "./lib/config";
 
 /** Bus Time's distance text, short enough for a row: "2 stops away" -> "2 stops". */
 function shortDistance(distance: string | null) {
@@ -241,7 +241,33 @@ function useClockSettings(deviceId: string | null): Settings {
 // ---------------------------------------------------------------------------
 // Page
 
+// The clock runs for days without anyone reloading it, so it checks every few
+// minutes whether a new version of the page has been published and reloads if
+// so. (The page is a static file: checking is free and doesn't run the Worker.)
+const UPDATE_CHECK_MS = 5 * 60 * 1000;
+
+function useReloadOnNewVersion() {
+  useEffect(() => {
+    let first: string | null = null;
+    const check = async () => {
+      try {
+        const res = await fetch(window.location.pathname, { cache: "no-store" });
+        if (!res.ok) return;
+        const html = await res.text();
+        if (first === null) first = html;
+        else if (html !== first) window.location.reload();
+      } catch {
+        // offline: try again next time
+      }
+    };
+    check();
+    const id = setInterval(check, UPDATE_CHECK_MS);
+    return () => clearInterval(id);
+  }, []);
+}
+
 export default function Home() {
+  useReloadOnNewVersion();
   const deviceId = useDeviceId();
   const settings = useClockSettings(deviceId);
   const { ready, config, pairing, linkedWaiting, offline } = settings;
@@ -473,7 +499,8 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
     mtaData?.stations[`${base}N`]?.name || mtaData?.stations[`${base}S`]?.name || base;
 
   // Lines with a train on screen right now ("6X" counts as 6X and 6).
-  const groupCount = groups.length + config.buses.length; // stations and bus stops on screen
+  const busGroups = groupBuses(config.buses); // both sides of a street together, like a station
+  const groupCount = groups.length + busGroups.length; // stations and bus stops on screen
   const perDirection = trainsShown(displayMode, groupCount);
   const visibleLines = new Set<string>();
   if (mtaData) {
@@ -599,45 +626,51 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
                     </div>
                   );
                 })}
-                {config.buses.map((stop) => {
-                  const data = mtaData.buses?.[stop.id];
-                  const buses = data?.buses.slice(0, perDirection) ?? [];
-                  return (
-                    <div key={`bus-${stop.id}`} className="flex-1 flex flex-col">
-                      <h2 className="font-bold" style={{ fontSize: headingFont }}>
-                        {stop.name}
-                      </h2>
-                      <h3 className="text-gray-400 truncate" style={{ fontSize: subFont }}>
-                        {stop.toward ? `Toward ${stop.toward}` : "Bus stop"}
-                      </h3>
-                      <div className="flex flex-col flex-1 gap-1">
-                        {buses.map((bus, index) => (
-                          <div key={index} className="px-1 rounded bg-gray-700 flex items-center gap-1">
-                            <BusBadge route={bus.route} height="5vh" />
-                            <FitText text={bus.destination} />
-                            <div className="flex items-center flex-shrink-0">
-                              {bus.rawEta !== null ? (
-                                <span className="font-bold leading-none py-1" style={{ fontSize: minutesFont }}>
-                                  {minutesAway(bus.rawEta)}
-                                  <span style={{ fontSize: "0.25em" }}>m</span>
-                                </span>
-                              ) : (
-                                <span className="text-gray-300 leading-tight text-right py-1" style={{ fontSize: subFont, maxWidth: "7em" }}>
-                                  {shortDistance(bus.distance)}
-                                </span>
+                {busGroups.map(({ name, stops }) => (
+                  <div key={`bus-${stops[0].id}`} className="flex-1 flex flex-col">
+                    <h2 className="font-bold" style={{ fontSize: headingFont }}>
+                      {name}
+                    </h2>
+                    <div className={`grid ${stops.length > 1 ? "grid-cols-2" : "grid-cols-1"} gap-2 flex-1`}>
+                      {stops.map((stop) => {
+                        const data = mtaData.buses?.[stop.id];
+                        const buses = data?.buses.slice(0, perDirection) ?? [];
+                        return (
+                          <div key={stop.id} className="flex flex-col min-w-0">
+                            <h3 className="text-gray-400 truncate" style={{ fontSize: subFont }}>
+                              {stop.toward ? `To ${stop.toward}` : "Bus stop"}
+                            </h3>
+                            <div className="flex flex-col flex-1 gap-1">
+                              {buses.map((bus, index) => (
+                                <div key={index} className="px-1 rounded bg-gray-700 flex items-center gap-1">
+                                  <BusBadge route={bus.route} height="5vh" />
+                                  <FitText text={bus.destination} />
+                                  <div className="flex items-center flex-shrink-0">
+                                    {bus.rawEta !== null ? (
+                                      <span className="font-bold leading-none py-1" style={{ fontSize: minutesFont }}>
+                                        {minutesAway(bus.rawEta)}
+                                        <span style={{ fontSize: "0.25em" }}>m</span>
+                                      </span>
+                                    ) : (
+                                      <span className="text-gray-300 leading-tight text-right py-1" style={{ fontSize: subFont, maxWidth: "5em" }}>
+                                        {shortDistance(bus.distance)}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              ))}
+                              {buses.length === 0 && (
+                                <div className="text-gray-500 py-2 flex-1 flex items-center" style={{ fontSize: subFont }}>
+                                  {data && !data.ok ? "Bus times unavailable" : "No buses"}
+                                </div>
                               )}
                             </div>
                           </div>
-                        ))}
-                        {buses.length === 0 && (
-                          <div className="text-gray-500 py-2 flex-1 flex items-center" style={{ fontSize: subFont }}>
-                            {data && !data.ok ? "Bus times unavailable" : "No buses"}
-                          </div>
-                        )}
-                      </div>
+                        );
+                      })}
                     </div>
-                  );
-                })}
+                  </div>
+                ))}
               </div>
             ) : displayMode === "compact" ? (
               // Compact: 2 columns, 800x480
@@ -679,30 +712,34 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
                     })}
                   </div>
                 ))}
-                {config.buses.map((stop) => {
-                  const data = mtaData.buses?.[stop.id];
-                  const buses = data?.buses.slice(0, perDirection) ?? [];
-                  return (
-                    <div key={`bus-${stop.id}`} className="text-xs">
-                      <h2 className="text-sm font-semibold mb-1">{stop.name}</h2>
-                      <h3 className="text-xs font-medium mb-1 truncate">{stop.toward ? `Toward ${stop.toward}` : "Bus stop"}</h3>
-                      <ul className="space-y-1">
-                        {buses.map((bus, index) => (
-                          <li key={index} className="p-1 rounded bg-gray-600 flex items-center gap-1">
-                            <BusBadge route={bus.route} height="1.25rem" />
-                            <div className="flex-1 min-w-0">
-                              <p className="text-xs truncate">{bus.destination}</p>
-                            </div>
-                            <p className="text-sm font-bold">
-                              {bus.rawEta !== null ? `${minutesAway(bus.rawEta)}m` : shortDistance(bus.distance)}
-                            </p>
-                          </li>
-                        ))}
-                        {buses.length === 0 && <li className="text-gray-500">{data && !data.ok ? "Bus times unavailable" : "No buses"}</li>}
-                      </ul>
-                    </div>
-                  );
-                })}
+                {busGroups.map(({ name, stops }) => (
+                  <div key={`bus-${stops[0].id}`} className="text-xs">
+                    <h2 className="text-sm font-semibold mb-1">{name}</h2>
+                    {stops.map((stop) => {
+                      const data = mtaData.buses?.[stop.id];
+                      const buses = data?.buses.slice(0, perDirection) ?? [];
+                      return (
+                        <div key={stop.id} className="mb-2">
+                          <h3 className="text-xs font-medium mb-1 truncate">{stop.toward ? `To ${stop.toward}` : "Bus stop"}</h3>
+                          <ul className="space-y-1">
+                            {buses.map((bus, index) => (
+                              <li key={index} className="p-1 rounded bg-gray-600 flex items-center gap-1">
+                                <BusBadge route={bus.route} height="1.25rem" />
+                                <div className="flex-1 min-w-0">
+                                  <p className="text-xs truncate">{bus.destination}</p>
+                                </div>
+                                <p className="text-sm font-bold">
+                                  {bus.rawEta !== null ? `${minutesAway(bus.rawEta)}m` : shortDistance(bus.distance)}
+                                </p>
+                              </li>
+                            ))}
+                            {buses.length === 0 && <li className="text-gray-500">{data && !data.ok ? "Bus times unavailable" : "No buses"}</li>}
+                          </ul>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ))}
               </div>
             ) : (
               // Normal: one column, large text
@@ -745,7 +782,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
                     </div>
                   );
                 })}
-                {config.buses.map((stop) => {
+                {busGroups.flatMap((g) => g.stops).map((stop) => {
                   const data = mtaData.buses?.[stop.id];
                   const buses = data?.buses.slice(0, perDirection) ?? [];
                   return (
