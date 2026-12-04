@@ -47,7 +47,9 @@ subway-clock stop       # close it
 subway-clock url        # print its address (includes the device id)
 ```
 
-If surf crashes, it's reopened within 5 seconds.
+If surf crashes, it's reopened within 5 seconds. After a restart (including the
+4 AM one) the clock opens by itself once Wi-Fi is up, rotated, with the same
+stations and layout.
 
 To change stations, use the phone that's linked. To link a different phone, tap
 the screen, then the ⚙️ button, and enter the new code on that phone.
@@ -71,9 +73,16 @@ journalctl -b -1 -n 40
 **`vcgencmd get_throttled` isn't `throttled=0x0`.** The power supply is too
 weak. Use the official 5 V 2.5 A supply.
 
-**Screen rotated wrong.** Rotation is a desktop setting, not part of the clock:
-`wlr-randr --output HDMI-A-1 --transform 270` (or set it in Screen
-Configuration).
+**Screen rotated wrong.** `subway-clock` applies the rotation in
+`~/.config/subway-clock/rotate` each time it starts (setup copies it from a
+desktop shortcut that runs `wlr-randr`, if you have one). To change it:
+
+```bash
+echo "HDMI-A-1 270" > ~/.config/subway-clock/rotate   # output, then 90 / 180 / 270 / normal
+subway-clock restart
+```
+
+`wlr-randr` lists your outputs.
 
 **`subway-clock: command not found`.** Open a new terminal, or run
 `~/.local/bin/subway-clock`.

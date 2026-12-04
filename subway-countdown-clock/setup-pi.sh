@@ -78,12 +78,27 @@ else
 fi
 [ -s "$CONF/site" ] || echo "$CLOCK_SITE" > "$CONF/site"
 
+# Screen rotation: wlr-randr settings don't survive a reboot, so the launcher
+# re-applies "<output> <transform>" from this file every time it starts.
+# Taken from a desktop shortcut that runs wlr-randr, if there is one.
+if [ ! -s "$CONF/rotate" ]; then
+  rot="$(grep -hoE "wlr-randr --output [^ ]+ --transform [0-9a-z-]+" "$HOME"/Desktop/*.desktop 2>/dev/null | head -1)"
+  if [ -n "$rot" ]; then
+    echo "$rot" | awk '{print $3, $5}' > "$CONF/rotate"
+    echo "  screen rotation $(cat "$CONF/rotate") (from your desktop shortcut) saved in $CONF/rotate"
+  else
+    echo "  no rotation found; to set one: echo \"HDMI-A-1 270\" > $CONF/rotate"
+  fi
+fi
+
 cat > "$BIN/subway-clock" <<'EOF'
 #!/bin/sh
 # subway-clock          start (or restart) the clock in surf
 # subway-clock stop     close it
 # subway-clock url      print the clock's address
 # surf is restarted automatically if it crashes. Settings: ~/.config/subway-clock/
+#   device-id  this clock's id    site  the clock's web address
+#   rotate     optional "<output> <transform>", e.g. "HDMI-A-1 270"
 CONF="$HOME/.config/subway-clock"
 URL="$(cat "$CONF/site")/?device=$(cat "$CONF/device-id")"
 
@@ -103,11 +118,23 @@ case "${1:-start}" in
   stop) stop; echo "Clock stopped." ;;
   keep-running)
     while true; do
+      # After a reboot Wi-Fi can take a while: wait until the site answers, or
+      # surf would sit on an error page. (Once loaded, the page rides out
+      # outages itself and keeps showing the last trains.)
+      i=0
+      while [ $i -lt 60 ] && ! curl -fsS -o /dev/null --max-time 5 "$(cat "$CONF/site")/"; do
+        i=$((i + 1))
+        sleep 5
+      done
       surf -F -K "$URL"
       sleep 5
     done ;;
   start|restart)
     stop
+    if [ -s "$CONF/rotate" ] && command -v wlr-randr >/dev/null 2>&1; then
+      set -- $(cat "$CONF/rotate")
+      wlr-randr --output "$1" --transform "$2" || echo "Couldn't rotate the screen (check $CONF/rotate)"
+    fi
     nohup "$0" keep-running >/dev/null 2>&1 &
     echo "Clock started: $URL" ;;
   *) echo "usage: subway-clock [start|stop|restart|url]"; exit 1 ;;
