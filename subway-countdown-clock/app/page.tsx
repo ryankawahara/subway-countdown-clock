@@ -8,8 +8,14 @@
 // link another phone.
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Bullet, alertLines } from "./lib/lines";
+import { Bullet, BusBadge, alertLines } from "./lib/lines";
 import { type ClockConfig, groupStations, normalizeConfig } from "./lib/config";
+
+/** Bus Time's distance text, short enough for a row: "2 stops away" -> "2 stops". */
+function shortDistance(distance: string | null) {
+  if (!distance) return "—";
+  return distance.replace(/\s+away$/i, "").replace(/^approaching$/i, "Near").replace(/^at stop$/i, "Here");
+}
 
 /** How many trains each direction shows, by layout. Alerts follow what's on screen. */
 function trainsShown(mode: ClockConfig["displayMode"], groupCount: number) {
@@ -27,7 +33,14 @@ const DEVICE_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
 
 type Train = { trainId: string; rawEta: number; destination: string | null; delay?: number };
 type StationData = { name: string; direction: string; trains: Train[] };
-type MtaData = { stations: Record<string, StationData> };
+type BusArrival = {
+  route: string;
+  destination: string;
+  rawEta: number | null; // seconds; null when Bus Time has no prediction yet
+  distance: string | null; // e.g. "2 stops away", "approaching"
+};
+type BusStopData = { name: string | null; ok: boolean; buses: BusArrival[] };
+type MtaData = { stations: Record<string, StationData>; buses?: Record<string, BusStopData> };
 type ServiceAlert = {
   id: string;
   headerText: string;
@@ -344,6 +357,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
   const hideTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const stationsKey = config.stations.join(",");
+  const busKey = config.buses.map((b) => b.id).join(",");
   const groups = groupStations(config.stations);
 
   // ⚙️ button: shown for a few seconds at start and after each tap.
@@ -370,10 +384,10 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
   // Trains, every 30 seconds
   useEffect(() => {
     setMtaData(null);
-    if (!stationsKey) return;
+    if (!stationsKey && !busKey) return;
     async function fetchMTA() {
       try {
-        const response = await fetch(`/api/mta?stations=${stationsKey}`);
+        const response = await fetch(`/api/mta?stations=${stationsKey}${busKey ? `&buses=${busKey}` : ""}`);
         if (!response.ok) throw new Error(`mta ${response.status}`);
         setMtaData(await response.json());
       } catch (error) {
@@ -383,7 +397,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
     fetchMTA();
     const interval = setInterval(fetchMTA, 30 * 1000);
     return () => clearInterval(interval);
-  }, [stationsKey]);
+  }, [stationsKey, busKey]);
 
   // Service alerts for the lines actually serving these stations, every 5 minutes
   const linesKey = mtaData
@@ -459,7 +473,8 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
     mtaData?.stations[`${base}N`]?.name || mtaData?.stations[`${base}S`]?.name || base;
 
   // Lines with a train on screen right now ("6X" counts as 6X and 6).
-  const perDirection = trainsShown(displayMode, groups.length);
+  const groupCount = groups.length + config.buses.length; // stations and bus stops on screen
+  const perDirection = trainsShown(displayMode, groupCount);
   const visibleLines = new Set<string>();
   if (mtaData) {
     for (const id of config.stations) {
@@ -483,6 +498,15 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
   const plannedAlerts = currentAlerts.filter((a) => a.isPlanned);
 
   const zoom = config.zoom / 100;
+
+  // Portrait sizing: big minutes shrink when needed so every row fits the
+  // screen: ~88vh to share once the time is shown, ~6vh per station or bus
+  // stop heading, ~5.5vh per alert ticker, ~1.5vh padding per row.
+  const tickers = (activeAlerts.length > 0 ? 1 : 0) + (plannedAlerts.length > 0 ? 1 : 0);
+  const rowVh = (88 - groupCount * 6 - tickers * 5.5) / (Math.max(1, groupCount) * perDirection) - 1.5;
+  const minutesFont = `clamp(1.5rem, ${Math.min(8, rowVh).toFixed(2)}vh, 4rem)`;
+  const headingFont = "clamp(1rem, 2.5vh, 1.5rem)";
+  const subFont = "clamp(0.75rem, 2vh, 1rem)";
 
   return (
     <div
@@ -522,9 +546,9 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
         <main className={`flex flex-col flex-1 min-h-0 ${displayMode === "normal" ? "px-16 max-w-3xl w-full justify-center" : "px-3 w-full"}`}>
           {displayMode === "normal" && <h1 className="text-2xl font-bold">{timeString}</h1>}
           <div className={displayMode === "normal" ? "mt-4" : "flex-1 flex flex-col min-h-0"}>
-            {groups.length === 0 ? (
+            {groupCount === 0 ? (
               <div className="flex-1 flex flex-col items-center justify-center text-center gap-4 py-8">
-                <p className="text-xl">No stations chosen yet.</p>
+                <p className="text-xl">No stations or bus stops chosen yet.</p>
                 <button onClick={onLinkPhone} className="bg-blue-600 active:bg-blue-500 px-6 py-4 rounded-lg text-lg">
                   Choose stations on your phone
                 </button>
@@ -536,15 +560,9 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
               <div className="flex flex-col flex-1 justify-between gap-1">
                 {groups.map(({ base, dirs }) => {
                   const maxTrains = perDirection;
-                  // Big minutes shrink when needed so every row fits the screen:
-                  // ~88vh to share once the time is shown, ~6vh per station
-                  // heading, ~5.5vh per alert ticker, ~1.5vh padding per row.
-                  const tickers = (activeAlerts.length > 0 ? 1 : 0) + (plannedAlerts.length > 0 ? 1 : 0);
-                  const rowVh = (88 - groups.length * 6 - tickers * 5.5) / (groups.length * maxTrains) - 1.5;
-                  const minutesFont = `clamp(1.5rem, ${Math.min(8, rowVh).toFixed(2)}vh, 4rem)`;
                   return (
                     <div key={base} className="flex-1 flex flex-col">
-                      <h2 className="font-bold" style={{ fontSize: "clamp(1rem, 2.5vh, 1.5rem)" }}>
+                      <h2 className="font-bold" style={{ fontSize: headingFont }}>
                         {stationName(base)}
                       </h2>
                       <div className={`grid ${dirs.length > 1 ? "grid-cols-2" : "grid-cols-1"} gap-2 flex-1`}>
@@ -552,7 +570,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
                           const station = mtaData.stations[base + dir];
                           return (
                             <div key={dir} className="flex flex-col">
-                              <h3 className="text-gray-400" style={{ fontSize: "clamp(0.75rem, 2vh, 1rem)" }}>
+                              <h3 className="text-gray-400" style={{ fontSize: subFont }}>
                                 {station?.direction || (dir === "N" ? "Uptown" : "Downtown")}
                               </h3>
                               <div className="flex flex-col flex-1 gap-1">
@@ -569,7 +587,7 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
                                   </div>
                                 ))}
                                 {(!station || station.trains.length === 0) && (
-                                  <div className="text-gray-500 py-2 flex-1 flex items-center" style={{ fontSize: "clamp(0.75rem, 2vh, 1rem)" }}>
+                                  <div className="text-gray-500 py-2 flex-1 flex items-center" style={{ fontSize: subFont }}>
                                     No trains
                                   </div>
                                 )}
@@ -577,6 +595,45 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
                             </div>
                           );
                         })}
+                      </div>
+                    </div>
+                  );
+                })}
+                {config.buses.map((stop) => {
+                  const data = mtaData.buses?.[stop.id];
+                  const buses = data?.buses.slice(0, perDirection) ?? [];
+                  return (
+                    <div key={`bus-${stop.id}`} className="flex-1 flex flex-col">
+                      <h2 className="font-bold" style={{ fontSize: headingFont }}>
+                        {stop.name}
+                      </h2>
+                      <h3 className="text-gray-400 truncate" style={{ fontSize: subFont }}>
+                        {stop.toward ? `Toward ${stop.toward}` : "Bus stop"}
+                      </h3>
+                      <div className="flex flex-col flex-1 gap-1">
+                        {buses.map((bus, index) => (
+                          <div key={index} className="px-1 rounded bg-gray-700 flex items-center gap-1">
+                            <BusBadge route={bus.route} height="5vh" />
+                            <FitText text={bus.destination} />
+                            <div className="flex items-center flex-shrink-0">
+                              {bus.rawEta !== null ? (
+                                <span className="font-bold leading-none py-1" style={{ fontSize: minutesFont }}>
+                                  {minutesAway(bus.rawEta)}
+                                  <span style={{ fontSize: "0.25em" }}>m</span>
+                                </span>
+                              ) : (
+                                <span className="text-gray-300 leading-tight text-right py-1" style={{ fontSize: subFont, maxWidth: "7em" }}>
+                                  {shortDistance(bus.distance)}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                        {buses.length === 0 && (
+                          <div className="text-gray-500 py-2 flex-1 flex items-center" style={{ fontSize: subFont }}>
+                            {data && !data.ok ? "Bus times unavailable" : "No buses"}
+                          </div>
+                        )}
                       </div>
                     </div>
                   );
@@ -622,6 +679,30 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
                     })}
                   </div>
                 ))}
+                {config.buses.map((stop) => {
+                  const data = mtaData.buses?.[stop.id];
+                  const buses = data?.buses.slice(0, perDirection) ?? [];
+                  return (
+                    <div key={`bus-${stop.id}`} className="text-xs">
+                      <h2 className="text-sm font-semibold mb-1">{stop.name}</h2>
+                      <h3 className="text-xs font-medium mb-1 truncate">{stop.toward ? `Toward ${stop.toward}` : "Bus stop"}</h3>
+                      <ul className="space-y-1">
+                        {buses.map((bus, index) => (
+                          <li key={index} className="p-1 rounded bg-gray-600 flex items-center gap-1">
+                            <BusBadge route={bus.route} height="1.25rem" />
+                            <div className="flex-1 min-w-0">
+                              <p className="text-xs truncate">{bus.destination}</p>
+                            </div>
+                            <p className="text-sm font-bold">
+                              {bus.rawEta !== null ? `${minutesAway(bus.rawEta)}m` : shortDistance(bus.distance)}
+                            </p>
+                          </li>
+                        ))}
+                        {buses.length === 0 && <li className="text-gray-500">{data && !data.ok ? "Bus times unavailable" : "No buses"}</li>}
+                      </ul>
+                    </div>
+                  );
+                })}
               </div>
             ) : (
               // Normal: one column, large text
@@ -660,6 +741,39 @@ function ClockView({ config, offline, onLinkPhone }: { config: ClockConfig; offl
                           </li>
                         ))}
                         {station.trains.length === 0 && <li className="text-gray-500">No trains</li>}
+                      </ul>
+                    </div>
+                  );
+                })}
+                {config.buses.map((stop) => {
+                  const data = mtaData.buses?.[stop.id];
+                  const buses = data?.buses.slice(0, perDirection) ?? [];
+                  return (
+                    <div key={`bus-${stop.id}`} className="mb-8">
+                      <h2 className="text-xl font-semibold mb-4">
+                        {stop.name}
+                        {stop.toward && <span className="text-gray-400 font-normal"> (toward {stop.toward})</span>}
+                      </h2>
+                      <ul className="space-y-2">
+                        {buses.map((bus, index) => (
+                          <li key={index} className="p-2 rounded bg-gray-600 flex items-center gap-3">
+                            <BusBadge route={bus.route} height="2rem" />
+                            <div className="flex-1">
+                              <p className="text-lg">{bus.destination}</p>
+                            </div>
+                            <div className="text-center">
+                              {bus.rawEta !== null ? (
+                                <>
+                                  <p className="text-2xl font-bold">{minutesAway(bus.rawEta)}</p>
+                                  <p className="text-xs">min</p>
+                                </>
+                              ) : (
+                                <p className="text-sm text-gray-300">{shortDistance(bus.distance)}</p>
+                              )}
+                            </div>
+                          </li>
+                        ))}
+                        {buses.length === 0 && <li className="text-gray-500">{data && !data.ok ? "Bus times unavailable" : "No buses"}</li>}
                       </ul>
                     </div>
                   );

@@ -5,11 +5,13 @@
 
 import { useEffect, useMemo, useState } from "react";
 import stationList from "../lib/stations.json";
-import { Bullet } from "../lib/lines";
+import { Bullet, BusBadge } from "../lib/lines";
 import {
+  type BusStop,
   type ClockConfig,
   DEFAULT_CONFIG,
   DISPLAY_MODES,
+  MAX_BUS_STOPS,
   groupStations,
   normalizeConfig,
 } from "../lib/config";
@@ -192,6 +194,26 @@ function Editor({ saved, onSaved, onUnlink }: { saved: ClockConfig | null; onSav
     }));
   }
 
+  function toggleBus(stop: BusStop) {
+    update((d) => ({
+      buses: d.buses.some((b) => b.id === stop.id)
+        ? d.buses.filter((b) => b.id !== stop.id)
+        : d.buses.length < MAX_BUS_STOPS
+          ? [...d.buses, stop]
+          : d.buses,
+    }));
+  }
+
+  function moveBus(index: number, by: -1 | 1) {
+    update((d) => {
+      const b = [...d.buses];
+      const j = index + by;
+      if (j < 0 || j >= b.length) return {};
+      [b[index], b[j]] = [b[j], b[index]];
+      return { buses: b };
+    });
+  }
+
   function moveGroup(index: number, by: -1 | 1) {
     update((d) => {
       const g = groupStations(d.stations);
@@ -276,12 +298,49 @@ function Editor({ saved, onSaved, onUnlink }: { saved: ClockConfig | null; onSav
             })}
           </ol>
         )}
-        {draft.displayMode === "portrait" && groups.length > 3 && (
-          <p className="text-sm text-yellow-300 mt-2">Portrait mode fits about 3 stations; more will be cramped.</p>
-        )}
       </section>
 
       <StationPicker selected={draft.stations} onToggle={toggle} />
+
+      {/* Bus stops */}
+      <section className="mt-10 mb-8">
+        <h2 className="text-lg font-semibold mb-3">Bus stops on the clock</h2>
+        {draft.buses.length === 0 ? (
+          <p className="text-gray-400 bg-gray-800 rounded-lg p-4">None. Add one below if you like.</p>
+        ) : (
+          <ol className="space-y-2">
+            {draft.buses.map((b, i) => (
+              <li key={b.id} className="bg-gray-800 rounded-lg p-3 flex items-center gap-3">
+                <div className="flex flex-col">
+                  <button onClick={() => moveBus(i, -1)} disabled={i === 0} aria-label="Move up" className="px-2 text-lg leading-none text-gray-300 disabled:text-gray-700">
+                    ▲
+                  </button>
+                  <button
+                    onClick={() => moveBus(i, 1)}
+                    disabled={i === draft.buses.length - 1}
+                    aria-label="Move down"
+                    className="px-2 text-lg leading-none text-gray-300 disabled:text-gray-700"
+                  >
+                    ▼
+                  </button>
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="font-semibold">{b.name}</div>
+                  <div className="text-sm text-gray-400 truncate">{b.toward ? `Toward ${b.toward}` : `Stop ${b.id}`}</div>
+                </div>
+                <button onClick={() => toggleBus(b)} aria-label={`Remove ${b.name}`} className="text-gray-400 hover:text-white px-2 text-xl">
+                  ✕
+                </button>
+              </li>
+            ))}
+          </ol>
+        )}
+        {draft.displayMode === "portrait" && groups.length + draft.buses.length > 3 && (
+          <p className="text-sm text-yellow-300 mt-2">Portrait mode fits about 3 stations and bus stops in all; more will be cramped.</p>
+        )}
+      </section>
+
+      <BusPicker selected={draft.buses} onToggle={toggleBus} />
 
       {/* Display settings */}
       <section className="mt-10">
@@ -432,6 +491,146 @@ function StationPicker({ selected, onToggle }: { selected: string[]; onToggle: (
             </div>
           </div>
         ))}
+        {results.length > MAX_RESULTS && (
+          <p className="text-gray-400 text-sm">
+            Showing {MAX_RESULTS} of {results.length}. Keep typing to narrow it down.
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Find bus stops by name, route, stop code, or nearby
+
+// [stopId, name, lat, lon, "Q58 Q59", "Flushing Via Corona Av|..."] (scripts/make-bus-stops.mjs)
+type BusStopRow = [string, string, number, number, string, string];
+type BusResult = { row: BusStopRow; feet?: number };
+
+function feetBetween(lat1: number, lon1: number, lat2: number, lon2: number) {
+  const dy = (lat2 - lat1) * 364000; // feet per degree of latitude
+  const dx = (lon2 - lon1) * 364000 * Math.cos((lat1 * Math.PI) / 180);
+  return Math.hypot(dx, dy);
+}
+const howFar = (feet: number) => (feet < 1000 ? `${Math.round(feet / 10) * 10} ft` : `${(feet / 5280).toFixed(1)} mi`);
+
+function BusPicker({ selected, onToggle }: { selected: BusStop[]; onToggle: (stop: BusStop) => void }) {
+  const [stops, setStops] = useState<BusStopRow[] | null>(null);
+  const [loadError, setLoadError] = useState(false);
+  const [query, setQuery] = useState("");
+  const [near, setNear] = useState<{ lat: number; lon: number } | null>(null);
+  const [nearStatus, setNearStatus] = useState("");
+
+  // The stop list (~300 KB) loads only when this section is used.
+  const load = () => {
+    if (stops || loadError) return;
+    fetch("/bus-stops.json")
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+      .then((rows: BusStopRow[]) => setStops(rows))
+      .catch(() => setLoadError(true));
+  };
+
+  const index = useMemo(() => stops?.map((r) => words(`${r[1]} ${r[4]} ${r[0]}`)) ?? [], [stops]);
+
+  const results: BusResult[] = useMemo(() => {
+    if (!stops) return [];
+    const q = words(query);
+    if (near && q.length === 0) {
+      return stops
+        .map((row) => ({ row, feet: feetBetween(near.lat, near.lon, row[2], row[3]) }))
+        .sort((a, b) => a.feet - b.feet)
+        .slice(0, 20);
+    }
+    if (q.length === 0) return [];
+    const found: BusResult[] = [];
+    stops.forEach((row, i) => {
+      if (q.every((w) => index[i].some((x) => x.startsWith(w)))) {
+        found.push({ row, feet: near ? feetBetween(near.lat, near.lon, row[2], row[3]) : undefined });
+      }
+    });
+    if (near) found.sort((a, b) => (a.feet ?? 0) - (b.feet ?? 0));
+    return found;
+  }, [stops, index, query, near]);
+
+  function findNearby() {
+    load();
+    if (!navigator.geolocation) {
+      setNearStatus("This browser can't share its location.");
+      return;
+    }
+    setNearStatus("Finding your location…");
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setNear({ lat: pos.coords.latitude, lon: pos.coords.longitude });
+        setNearStatus("");
+      },
+      () => setNearStatus("Couldn't get your location. Search by name instead."),
+      { enableHighAccuracy: true, timeout: 15000 }
+    );
+  }
+
+  const full = selected.length >= MAX_BUS_STOPS;
+
+  return (
+    <section>
+      <h2 className="text-lg font-semibold mb-3">Add a bus stop</h2>
+      <input
+        type="search"
+        value={query}
+        onFocus={load}
+        onChange={(e) => setQuery(e.target.value)}
+        placeholder="Stop name, route or stop code"
+        className="w-full bg-black border-2 border-gray-700 focus:border-blue-500 outline-none rounded-lg px-4 py-3 text-lg"
+      />
+      <div className="flex items-center gap-3 mt-3">
+        <button onClick={findNearby} className="bg-gray-800 hover:bg-gray-700 rounded-lg px-4 py-2">
+          📍 {near ? "Nearest first" : "Stops near me"}
+        </button>
+        {near && (
+          <button onClick={() => setNear(null)} className="text-sm text-gray-400">
+            Clear
+          </button>
+        )}
+        <span className="text-sm text-gray-400">{nearStatus}</span>
+      </div>
+
+      <div className="mt-4 space-y-2">
+        {loadError && <p className="text-red-400">Couldn&apos;t load the bus stop list. Check your connection and reload.</p>}
+        {!loadError && query === "" && !near && (
+          <p className="text-gray-500 text-sm">
+            e.g. &ldquo;Grand Av 74 St&rdquo;, &ldquo;Q47&rdquo;, or the 6-digit code on the bus stop sign.
+          </p>
+        )}
+        {!stops && !loadError && (query !== "" || near) && <p className="text-gray-400">Loading bus stops…</p>}
+        {stops && (query !== "" || near) && results.length === 0 && <p className="text-gray-400">No bus stops found.</p>}
+        {results.slice(0, MAX_RESULTS).map(({ row, feet }) => {
+          const [id, name, , , routes, toward] = row;
+          const firstToward = toward.split("|")[0] || "";
+          const on = selected.some((b) => b.id === id);
+          return (
+            <div key={id} className="bg-gray-800 rounded-lg p-3">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-semibold">{name}</span>
+                <span className="flex gap-1 flex-wrap">
+                  {routes.split(" ").map((r) => (
+                    <BusBadge key={r} route={r} height="1.4rem" />
+                  ))}
+                </span>
+                <span className="text-xs text-gray-400 ml-auto">{feet !== undefined ? howFar(feet) : `#${id}`}</span>
+              </div>
+              {firstToward && <p className="text-sm text-gray-300 mt-1">Toward {firstToward}</p>}
+              <button
+                onClick={() => onToggle({ id, name, toward: firstToward })}
+                disabled={!on && full}
+                aria-pressed={on}
+                className={`w-full mt-2 rounded-lg py-2.5 font-semibold disabled:opacity-40 ${on ? "bg-green-600 hover:bg-green-700" : "bg-gray-700 hover:bg-gray-600"}`}
+              >
+                {on ? "✓ On the clock" : full ? `Up to ${MAX_BUS_STOPS} bus stops` : "Add to clock"}
+              </button>
+            </div>
+          );
+        })}
         {results.length > MAX_RESULTS && (
           <p className="text-gray-400 text-sm">
             Showing {MAX_RESULTS} of {results.length}. Keep typing to narrow it down.

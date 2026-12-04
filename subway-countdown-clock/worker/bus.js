@@ -14,6 +14,12 @@ const VISITS_PER_STOP = 8;
 // SIRI JSON gives some fields as a string, some versions as a one-item array.
 const text = (v) => (Array.isArray(v) ? v[0] : v) ?? null;
 
+// "EAST HARLEM 125 ST via 1 AV" -> "East Harlem 125 St via 1 Av"
+const titleCase = (s) =>
+  s.replace(/[A-Za-z][A-Za-z']*/g, (w) =>
+    w === "via" || /^(SBS|LTD|JFK|LGA)$/.test(w) ? w : w[0] + w.slice(1).toLowerCase()
+  );
+
 /** Arrivals at one stop, or null if Bus Time couldn't answer. */
 async function fetchStop(stopId, key) {
   const url =
@@ -38,12 +44,12 @@ async function fetchStop(stopId, key) {
   for (const visit of delivery.MonitoredStopVisit || []) {
     const journey = visit.MonitoredVehicleJourney || {};
     const call = journey.MonitoredCall || {};
-    name ??= text(call.StopPointName);
+    name ??= titleCase(text(call.StopPointName) || "") || null;
     const when = call.ExpectedArrivalTime || call.ExpectedDepartureTime || null;
     const distances = call.Extensions?.Distances || {};
     arrivals.push({
       route: text(journey.PublishedLineName) || "?",
-      destination: text(journey.DestinationName) || "",
+      destination: titleCase(text(journey.DestinationName) || ""),
       eta: when ? Math.round(Date.parse(when) / 1000) : null, // null: no prediction yet
       stopsAway: typeof distances.StopsFromCall === "number" ? distances.StopsFromCall : null,
       distance: distances.PresentableDistance || null, // e.g. "2 stops away", "at stop"

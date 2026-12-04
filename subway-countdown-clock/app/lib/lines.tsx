@@ -53,3 +53,27 @@ export function Bullet({ line, size = "2rem", fontSize, className = "" }: Bullet
     </span>
   );
 }
+
+type BusBadgeProps = { route: string; height?: string; fontSize?: string };
+
+/** A bus route label ("Q47", "M15-SBS") in a rounded box. Select Bus Service is blue, like its signs. */
+export function BusBadge({ route, height = "2rem", fontSize }: BusBadgeProps) {
+  const sbs = /-SBS$/.test(route);
+  const label = route.replace(/-SBS$/, "");
+  return (
+    <span
+      className="inline-flex flex-col items-center justify-center font-bold flex-shrink-0 leading-none rounded-md px-1"
+      style={{
+        height,
+        minWidth: height,
+        fontSize: fontSize || `calc(${height} * ${label.length > 3 ? 0.42 : 0.5})`,
+        background: sbs ? "#0078C6" : "#F2A900",
+        color: sbs ? "#FFFFFF" : "#000000",
+      }}
+      aria-label={`${label}${sbs ? " Select Bus Service" : ""} bus`}
+    >
+      {label}
+      {sbs && <span style={{ fontSize: "0.5em", marginTop: "0.15em" }}>SBS</span>}
+    </span>
+  );
+}

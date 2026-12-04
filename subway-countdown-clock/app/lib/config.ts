@@ -2,8 +2,12 @@
 
 export type DisplayMode = "portrait" | "compact" | "normal";
 
+/** A bus stop on the clock. Name and direction come from the stop list, so the clock can label it even with no buses due. */
+export type BusStop = { id: string; name: string; toward: string };
+
 export type ClockConfig = {
   stations: string[]; // stop ids with direction, in display order, e.g. ["A40N", "A40S"]
+  buses: BusStop[]; // shown after the stations, in this order
   displayMode: DisplayMode;
   zoom: number; // percent, 50-200
 };
@@ -14,9 +18,12 @@ export const DISPLAY_MODES: { id: DisplayMode; label: string; hint: string }[] =
   { id: "normal", label: "Normal", hint: "Big text, one column" },
 ];
 
-export const DEFAULT_CONFIG: ClockConfig = { stations: [], displayMode: "portrait", zoom: 100 };
+export const DEFAULT_CONFIG: ClockConfig = { stations: [], buses: [], displayMode: "portrait", zoom: 100 };
 
 const STOP_ID_RE = /^[A-Z0-9]{2,4}[NS]$/;
+const BUS_STOP_RE = /^\d{3,7}$/; // same as worker/bus.js
+export const MAX_BUS_STOPS = 6; // same as worker/bus.js
+const shortText = (v: unknown) => (typeof v === "string" ? v.slice(0, 80) : "");
 
 /** Turns whatever the server holds into a valid config (fills gaps with defaults). */
 export function normalizeConfig(raw: unknown): ClockConfig {
@@ -29,7 +36,15 @@ export function normalizeConfig(raw: unknown): ClockConfig {
     : DEFAULT_CONFIG.displayMode;
   const zoomNum = typeof c.zoom === "number" ? c.zoom : DEFAULT_CONFIG.zoom;
   const zoom = Math.min(200, Math.max(50, Math.round(zoomNum / 10) * 10));
-  return { stations, displayMode, zoom };
+  const buses: BusStop[] = [];
+  for (const b of Array.isArray(c.buses) ? c.buses : []) {
+    const id = b && typeof b === "object" ? (b as Record<string, unknown>).id : null;
+    if (typeof id !== "string" || !BUS_STOP_RE.test(id) || buses.some((x) => x.id === id)) continue;
+    const r = b as Record<string, unknown>;
+    buses.push({ id, name: shortText(r.name) || `Stop ${id}`, toward: shortText(r.toward) });
+    if (buses.length === MAX_BUS_STOPS) break;
+  }
+  return { stations, buses, displayMode, zoom };
 }
 
 /** Groups ["A40N","A40S","231S"] into [{ base: "A40", dirs: ["N","S"] }, { base: "231", dirs: ["S"] }], keeping order. */

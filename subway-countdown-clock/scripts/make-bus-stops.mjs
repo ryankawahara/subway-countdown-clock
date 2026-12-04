@@ -88,9 +88,14 @@ async function eachRow(stream, onRow) {
   handle(rest);
 }
 
-// "GRAND AV/74 ST" -> "Grand Av/74 St"
+// "GRAND AV/74 ST" -> "Grand Av/74 St"; "via" stays lower case, like Bus Time's destinations.
 const titleCase = (s) =>
-  s.toLowerCase().replace(/(^|[\s/\-(&.])([a-z])/g, (_, sep, c) => sep + c.toUpperCase()).trim();
+  s
+    .toLowerCase()
+    .replace(/(^|[\s/\-(&.])([a-z])/g, (_, sep, c) => sep + c.toUpperCase())
+    .replace(/ Via /g, " via ")
+    .replace(/(Sbs|Ltd|Jfk|Lga)/g, (w) => w.toUpperCase())
+    .trim();
 
 const stops = new Map(); // id -> { name, lat, lon, routes: Set, toward: Map(headsign -> count) }
 
